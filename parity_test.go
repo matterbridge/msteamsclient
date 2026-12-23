@@ -33,7 +33,7 @@ func newTestAuthenticatedClient(t *testing.T, srvURL string) *Client {
 
 	c.authMu.Lock()
 	c.tokenState = *c.cred.TokenState
-	c.scopeTokens[scope] = accessTokenEntry{
+	c.scopeTokens[scope] = accessTokenEntry{ //nolint:gosec // mock token in test
 		token:     "mock-mt-token",
 		expiresAt: time.Now().Add(time.Hour),
 	}
