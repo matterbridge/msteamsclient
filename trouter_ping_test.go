@@ -37,7 +37,7 @@ func TestTrouterHeartbeatAndReadDeadline(t *testing.T) {
 	}
 }
 
-func dialTestTrouterWS(t *testing.T, handler func(conn *websocket.Conn)) *websocket.Conn {
+func dialTestTrouterWSWithHandler(t *testing.T, handler func(conn *websocket.Conn)) *websocket.Conn {
 	t.Helper()
 
 	upgrader := websocket.Upgrader{
@@ -82,7 +82,7 @@ func parseSocketIOPingID(frame string) (string, bool) {
 
 func TestWsPingRoundTripAndAckFormats(t *testing.T) {
 	// Server replies to first ping with "6:::<id>" and second with "6:::<id>+[]".
-	conn := dialTestTrouterWS(t, func(srvConn *websocket.Conn) {
+	conn := dialTestTrouterWSWithHandler(t, func(srvConn *websocket.Conn) {
 		replyIdx := 0
 
 		for {
@@ -162,7 +162,7 @@ func TestWsPingDisconnectCancelAndNotConnected(t *testing.T) {
 
 	// Server accepts ping frames without acknowledging them.
 	pingReceived := make(chan struct{}, 2)
-	conn := dialTestTrouterWS(t, func(srvConn *websocket.Conn) {
+	conn := dialTestTrouterWSWithHandler(t, func(srvConn *websocket.Conn) {
 		for {
 			_, _, readErr := srvConn.ReadMessage()
 			if readErr != nil {
@@ -227,6 +227,53 @@ func TestWsPingDisconnectCancelAndNotConnected(t *testing.T) {
 	err = c.WsPing(t.Context())
 	if err == nil {
 		t.Fatal("expected error when session is expired")
+	}
+}
+
+func TestWsPingUnblocksOnSuspendClaim(t *testing.T) {
+	pingReceived := make(chan struct{}, 1)
+	conn := dialTestTrouterWSWithHandler(t, func(srvConn *websocket.Conn) {
+		for {
+			_, _, readErr := srvConn.ReadMessage()
+			if readErr != nil {
+				return
+			}
+
+			select {
+			case pingReceived <- struct{}{}:
+			default:
+			}
+		}
+	})
+
+	c := New(Credentials{})
+	c.wsConn = conn
+	c.wsConnected.Store(true)
+
+	errCh := make(chan error, 1)
+
+	go func() {
+		errCh <- c.WsPing(t.Context())
+	}()
+
+	select {
+	case <-pingReceived:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for WsPing frame before suspend claim")
+	}
+
+	claimed := c.claimSuspendWS()
+	if claimed != conn {
+		t.Fatalf("expected claimSuspendWS to return conn, got %#v", claimed)
+	}
+
+	select {
+	case pingErr := <-errCh:
+		if !errors.Is(pingErr, errTrouterClosed) {
+			t.Fatalf("expected errTrouterClosed on claimSuspendWS, got %v", pingErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("WsPing did not unblock when claimSuspendWS ran")
 	}
 }
 
