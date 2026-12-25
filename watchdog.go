@@ -29,7 +29,11 @@ func (c *Client) resetSuspendWatchdogAt(now time.Time) {
 	c.watchdogResetSeq.Add(1)
 }
 
-func (c *Client) claimSuspendWS(resetSeq uint64) *websocket.Conn {
+func (c *Client) claimSuspendWS() *websocket.Conn {
+	return c.claimSuspendWSForSeq(c.watchdogResetSeq.Load())
+}
+
+func (c *Client) claimSuspendWSForSeq(resetSeq uint64) *websocket.Conn {
 	c.wsMu.Lock()
 	conn := c.wsConn
 
@@ -104,7 +108,7 @@ func (c *Client) handleSuspendResume(ctx context.Context, wallDelta time.Duratio
 		return
 	}
 
-	conn := c.claimSuspendWS(resetSeq)
+	conn := c.claimSuspendWSForSeq(resetSeq)
 	if conn == nil {
 		return
 	}

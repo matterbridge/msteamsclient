@@ -165,6 +165,10 @@ func TestMSTeamsSuspendWatchdogSkipsPostWakeReconnect(t *testing.T) {
 		t.Fatal("expected pre-sleep reconnected conn3 to close after subsequent suspend")
 	}
 
+	if got := c.claimSuspendWS(); got != nil {
+		t.Fatalf("expected nil from claimSuspendWS after disconnect, got %v", got)
+	}
+
 	cancel()
 
 	select {
