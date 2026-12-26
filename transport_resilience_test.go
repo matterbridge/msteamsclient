@@ -130,4 +130,20 @@ func TestNextTrouterReconnectWait(t *testing.T) {
 			t.Fatalf("failure %d = (%s, %v), want (%s, false)", i+1, wait, stable, wantWait)
 		}
 	}
+
+	// With Jitter enabled, the initial post-drop delay stays within [base, base*1.5].
+	jb := &backoff.Backoff{
+		Min:    trouterMinBackoff,
+		Max:    trouterMaxBackoff,
+		Factor: 2,
+		Jitter: true,
+	}
+	maxInitial := trouterInitialReconnectDelay + trouterInitialReconnectDelay/2
+
+	for range 32 {
+		got, ok := nextTrouterReconnectWait(trouterStableDuration, jb)
+		if !ok || got < trouterInitialReconnectDelay || got > maxInitial {
+			t.Fatalf("jittered initial delay = (%s, %v), want in [%s, %s] with stable=true", got, ok, trouterInitialReconnectDelay, maxInitial)
+		}
+	}
 }
