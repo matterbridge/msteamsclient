@@ -907,8 +907,9 @@ func (c *Client) parseRawChatMessage(raw *rawChatMessage, fallbackConvID string)
 	}
 
 	emotions := parseRawEmotions(raw.Properties.Emotions, raw.Emotions)
+	htmlAtts := extractHTMLImageAttachments(raw.Content)
 
-	c.traceMessageAttachments(raw)
+	c.traceMessageAttachments(raw.ID, raw.Properties.Files, htmlAtts)
 
 	msg := &ChatMessage{
 		ID:              raw.ID,
@@ -926,7 +927,7 @@ func (c *Client) parseRawChatMessage(raw *rawChatMessage, fallbackConvID string)
 		DeleteAt:        parseRawMillis(raw.Properties.DeleteTime),
 		Version:         parseRawString(raw.Version),
 		Mentions:        parseRawMentions(raw.Properties.Mentions),
-		Attachments:     mergeAttachments(parseRawFiles(raw.Properties.Files), extractHTMLImageAttachments(raw.Content)),
+		Attachments:     mergeAttachments(parseRawFiles(raw.Properties.Files), htmlAtts),
 		Emotions:        emotions,
 	}
 
@@ -1192,17 +1193,25 @@ func parseRawMentions(raw json.RawMessage) []Mention {
 	return out
 }
 
-func (c *Client) traceMessageAttachments(raw *rawChatMessage) {
+const maxTraceAttachmentLogLen = 4096
+
+func (c *Client) traceMessageAttachments(msgID, rawFiles string, htmlAtts []Attachment) {
 	if c.rootLogger == nil || !c.rootLogger.IsLevelEnabled(logrus.TraceLevel) {
 		return
 	}
 
-	if raw.Properties.Files != "" {
-		c.logger.Tracef("Message %s properties.files: %s", raw.ID, raw.Properties.Files)
+	if rawFiles != "" {
+		logged := rawFiles
+		if len(logged) > maxTraceAttachmentLogLen {
+			logged = logged[:maxTraceAttachmentLogLen] + "..."
+		}
+
+		c.logger.Tracef("Message %s properties.files: %s", msgID, logged)
 	}
 
-	if strings.Contains(raw.Content, "<img") || strings.Contains(raw.Content, "<IMG") {
-		c.logger.Tracef("Message %s HTML with img: %s", raw.ID, raw.Content)
+	for _, att := range htmlAtts {
+		c.logger.Tracef("Message %s inline HTML image: id=%q name=%q mime=%q %dx%d url=%s",
+			msgID, att.ID, att.Name, att.ContentType, att.Width, att.Height, att.URL)
 	}
 }
 
@@ -1235,12 +1244,11 @@ func parseRawFiles(raw string) []Attachment {
 		}
 
 		size := firstPositiveInt64(f.FileSize, f.Size, f.FileInfo.FileSize, f.FileInfo.Size)
-		width := firstPositiveInt(f.Width, f.FilePreview.Width, f.FilePreview.PreviewWidth)
-		height := firstPositiveInt(f.Height, f.FilePreview.Height, f.FilePreview.PreviewHeight)
-
-		if width <= 0 || height <= 0 {
-			width, height = 0, 0
-		}
+		width, height := firstPositiveDimPair(
+			[2]int{f.Width, f.Height},
+			[2]int{f.FilePreview.Width, f.FilePreview.Height},
+			[2]int{f.FilePreview.PreviewWidth, f.FilePreview.PreviewHeight},
+		)
 
 		out = append(out, Attachment{
 			ID:          f.ID,
@@ -1256,14 +1264,14 @@ func parseRawFiles(raw string) []Attachment {
 	return out
 }
 
-func firstPositiveInt(vals ...int) int {
-	for _, v := range vals {
-		if v > 0 {
-			return v
+func firstPositiveDimPair(pairs ...[2]int) (int, int) {
+	for _, p := range pairs {
+		if p[0] > 0 && p[1] > 0 {
+			return p[0], p[1]
 		}
 	}
 
-	return 0
+	return 0, 0
 }
 
 func firstPositiveInt64(vals ...int64) int64 {

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	stdhtml "html"
 	"math"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -817,8 +818,21 @@ func WrapReplyQuoteHTML(parentMRI, parentAuthor, parentID, parentSnippet, bodyHT
 	return b.String()
 }
 
+func containsImgTag(s string) bool {
+	for i := 0; i+3 < len(s); i++ {
+		if s[i] == '<' &&
+			(s[i+1] == 'i' || s[i+1] == 'I') &&
+			(s[i+2] == 'm' || s[i+2] == 'M') &&
+			(s[i+3] == 'g' || s[i+3] == 'G') {
+			return true
+		}
+	}
+
+	return false
+}
+
 func extractHTMLImageAttachments(rawHTML string) []Attachment {
-	if !strings.Contains(rawHTML, "<img") && !strings.Contains(rawHTML, "<IMG") {
+	if !containsImgTag(rawHTML) {
 		return nil
 	}
 
@@ -882,22 +896,12 @@ func htmlImageNodeToAttachment(n *html.Node) (Attachment, bool) {
 	}
 
 	style := getAttr(n, "style")
-	width := parseHTMLDimension(
-		getAttr(n, "original-width"),
-		getAttr(n, "data-original-width"),
-		getAttr(n, "width"),
-		extractCSSStyleProp(style, "width"),
+	width, height := firstPositiveDimPair(
+		[2]int{parseHTMLDimension(getAttr(n, "original-width")), parseHTMLDimension(getAttr(n, "original-height"))},
+		[2]int{parseHTMLDimension(getAttr(n, "data-original-width")), parseHTMLDimension(getAttr(n, "data-original-height"))},
+		[2]int{parseHTMLDimension(getAttr(n, "width")), parseHTMLDimension(getAttr(n, "height"))},
+		[2]int{parseHTMLDimension(extractCSSStyleProp(style, "width")), parseHTMLDimension(extractCSSStyleProp(style, "height"))},
 	)
-	height := parseHTMLDimension(
-		getAttr(n, "original-height"),
-		getAttr(n, "data-original-height"),
-		getAttr(n, "height"),
-		extractCSSStyleProp(style, "height"),
-	)
-
-	if width <= 0 || height <= 0 {
-		width, height = 0, 0
-	}
 
 	return Attachment{
 		ID:          id,
@@ -916,7 +920,22 @@ func isHTTPImageURL(raw string) bool {
 }
 
 func isTeamsMediaImageURL(raw string) bool {
-	return strings.Contains(raw, "/v1/objects/") || strings.Contains(raw, "/hostedContents/")
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return false
+	}
+
+	if !strings.Contains(u.Path, "/v1/objects/") && !strings.Contains(u.Path, "/hostedContents/") {
+		return false
+	}
+
+	host := strings.ToLower(u.Hostname())
+
+	return host == "graph.microsoft.com" ||
+		strings.HasSuffix(host, ".asm.skype.com") ||
+		strings.HasSuffix(host, ".teams.microsoft.com") ||
+		strings.HasSuffix(host, ".teams.live.com") ||
+		strings.HasSuffix(host, ".spaces.skype.com")
 }
 
 func htmlImageAttachmentName(n *html.Node) string {
@@ -960,26 +979,24 @@ func normalizeImageScopeMIME(scope string) string {
 	}
 }
 
-func parseHTMLDimension(candidates ...string) int {
-	for _, raw := range candidates {
-		s := strings.TrimSpace(raw)
-		if s == "" {
-			continue
-		}
+func parseHTMLDimension(raw string) int {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0
+	}
 
-		if len(s) > 2 && strings.EqualFold(s[len(s)-2:], "px") {
-			s = strings.TrimSpace(s[:len(s)-2])
-		}
+	if len(s) > 2 && strings.EqualFold(s[len(s)-2:], "px") {
+		s = strings.TrimSpace(s[:len(s)-2])
+	}
 
-		v, err := strconv.ParseFloat(s, 64)
-		if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 || v > math.MaxInt32 {
-			continue
-		}
+	v, err := strconv.ParseFloat(s, 64)
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 || v > math.MaxInt32 {
+		return 0
+	}
 
-		n := int(math.Round(v))
-		if n > 0 {
-			return n
-		}
+	n := int(math.Round(v))
+	if n > 0 {
+		return n
 	}
 
 	return 0

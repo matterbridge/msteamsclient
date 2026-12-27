@@ -26,12 +26,20 @@ func TestParseRawFilesMetadataAndDimensions(t *testing.T) {
 			"objectUrl": "https://tenant.sharepoint.com/sites/eng/notes.pdf",
 			"width": 800,
 			"height": -1
+		},
+		{
+			"id": "file-4",
+			"title": "fallback-pair.jpg",
+			"fileType": "jpg",
+			"objectUrl": "https://my.microsoftpersonalcontent.com/personal/abc/fallback-pair.jpg",
+			"width": 1920,
+			"filePreview": {"previewWidth": 1204, "previewHeight": 1600}
 		}
 	]`
 
 	atts := parseRawFiles(raw)
-	if len(atts) != 3 {
-		t.Fatalf("expected 3 attachments, got %d", len(atts))
+	if len(atts) != 4 {
+		t.Fatalf("expected 4 attachments, got %d", len(atts))
 	}
 
 	want0 := Attachment{
@@ -62,6 +70,10 @@ func TestParseRawFilesMetadataAndDimensions(t *testing.T) {
 
 	if atts[2].Width != 0 || atts[2].Height != 0 {
 		t.Fatalf("expected partial/negative dimensions to be omitted, got %+v", atts[2])
+	}
+
+	if atts[3].Width != 1204 || atts[3].Height != 1600 {
+		t.Fatalf("expected matched filePreview pair 1204x1600 instead of mismatched top-level width, got %+v", atts[3])
 	}
 }
 
@@ -129,10 +141,45 @@ func TestExtractHTMLImageAttachmentsAndMerge(t *testing.T) {
 			`<span itemtype="http://schema.skype.com/Emoji"><img src="https://us-api.asm.skype.com/v1/objects/emo2/views/imgo" width="20" height="20"></span>` +
 			`<img itemtype="http://schema.skype.com/Emoji" src="https://statics.teams.cdn.office.net/smile.png" width="20" height="20">` +
 			`<img src="https://example.com/pixel.png" width="1" height="1">` +
+			`<img src="https://evil.example/v1/objects/spoof/views/imgo" width="800" height="600">` +
 			`<img itemtype="http://schema.skype.com/AMSImage" src="data:image/png;base64,AAAA" width="100" height="100">`
 
 		if atts := extractHTMLImageAttachments(rawHTML); len(atts) != 0 {
 			t.Fatalf("expected 0 attachments, got %+v", atts)
+		}
+	})
+}
+
+func TestMergeHTMLImageAndRawFileAttachments(t *testing.T) {
+	c := New(Credentials{})
+
+	t.Run("matched dimension pairs, mixed-case Img, Teams host without itemtype, and URL-only merge", func(t *testing.T) {
+		msg := c.parseRawChatMessage(&rawChatMessage{
+			ID:             "m3",
+			ConversationID: "19:conv@thread.v2",
+			MessageType:    msgTypeRichTextHTML,
+			Content: `<p>` +
+				`<Img src="https://us-api.asm.skype.com/v1/objects/0-cus-d1-pair/views/imgo" original-width="3024" width="300" height="400">` +
+				`<img itemtype="http://schema.skype.com/AMSImage" src="https://tenant.sharepoint.com/same.png" width="738" height="384">` +
+				`</p>`,
+			Properties: rawMsgProps{
+				Files: `[{"id":"file-url-match","title":"same.png","objectUrl":"https://tenant.sharepoint.com/same.png"}]`,
+			},
+		}, "")
+		if msg == nil {
+			t.Fatal("expected parsed message")
+		}
+
+		if len(msg.Attachments) != 2 {
+			t.Fatalf("expected 2 attachments, got %d: %+v", len(msg.Attachments), msg.Attachments)
+		}
+
+		if msg.Attachments[0].ID != "file-url-match" || msg.Attachments[0].Width != 738 || msg.Attachments[0].Height != 384 {
+			t.Fatalf("expected URL-matched merge with 738x384, got %+v", msg.Attachments[0])
+		}
+
+		if msg.Attachments[1].Width != 300 || msg.Attachments[1].Height != 400 {
+			t.Fatalf("expected matched width/height pair 300x400 (ignoring single original-width), got %+v", msg.Attachments[1])
 		}
 	})
 
