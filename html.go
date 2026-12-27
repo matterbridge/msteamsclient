@@ -3,6 +3,7 @@ package msteamsclient
 import (
 	"fmt"
 	stdhtml "html"
+	"math"
 	"regexp"
 	"strconv"
 	"strings"
@@ -12,8 +13,10 @@ import (
 )
 
 const (
-	skypeReplyItemType = "http://schema.skype.com/Reply"
-	skypeEmojiItemType = "http://schema.skype.com/Emoji"
+	skypeReplyItemType    = "http://schema.skype.com/Reply"
+	skypeEmojiItemType    = "http://schema.skype.com/Emoji"
+	skypeAMSImageItemType = "http://schema.skype.com/AMSImage"
+	htmlTagBlockquote     = "blockquote"
 )
 
 var (
@@ -72,7 +75,7 @@ func ExtractReplyParentID(rawHTML string) string {
 }
 
 func findReplyItemID(n *html.Node) string {
-	if n.Type == html.ElementNode && n.Data == "blockquote" {
+	if n.Type == html.ElementNode && n.Data == htmlTagBlockquote {
 		if getAttr(n, "itemtype") == skypeReplyItemType {
 			if id := strings.TrimSpace(getAttr(n, "itemid")); id != "" {
 				return id
@@ -179,7 +182,7 @@ func (r *htmlRenderer) renderElementNode(b *strings.Builder, n *html.Node, inPre
 		b.WriteString("```\n")
 
 		return
-	case "blockquote":
+	case htmlTagBlockquote:
 		if getAttr(n, "itemtype") == skypeReplyItemType {
 			return
 		}
@@ -812,4 +815,191 @@ func WrapReplyQuoteHTML(parentMRI, parentAuthor, parentID, parentSnippet, bodyHT
 	b.WriteString(bodyHTML)
 
 	return b.String()
+}
+
+func extractHTMLImageAttachments(rawHTML string) []Attachment {
+	if !strings.Contains(rawHTML, "<img") && !strings.Contains(rawHTML, "<IMG") {
+		return nil
+	}
+
+	doc, err := html.Parse(strings.NewReader(rawHTML))
+	if err != nil {
+		return nil
+	}
+
+	var out []Attachment
+
+	walkHTMLImageAttachments(doc, &out)
+
+	return out
+}
+
+func walkHTMLImageAttachments(n *html.Node, out *[]Attachment) {
+	if n.Type == html.ElementNode {
+		switch n.Data {
+		case "script", "style", "head", "emoji":
+			return
+		case htmlTagBlockquote:
+			if getAttr(n, "itemtype") == skypeReplyItemType {
+				return
+			}
+		case "img":
+			if att, ok := htmlImageNodeToAttachment(n); ok {
+				*out = mergeAttachments(*out, []Attachment{att})
+			}
+
+			return
+		default:
+			if getAttr(n, "itemtype") == skypeEmojiItemType {
+				return
+			}
+		}
+	}
+
+	for c := n.FirstChild; c != nil; c = c.NextSibling {
+		walkHTMLImageAttachments(c, out)
+	}
+}
+
+func htmlImageNodeToAttachment(n *html.Node) (Attachment, bool) {
+	itemType := strings.TrimSpace(getAttr(n, "itemtype"))
+	if itemType == skypeEmojiItemType {
+		return Attachment{}, false
+	}
+
+	src := sanitizeAttachmentURL(getAttr(n, "src"))
+	if !isHTTPImageURL(src) {
+		return Attachment{}, false
+	}
+
+	if itemType != skypeAMSImageItemType && !isTeamsMediaImageURL(src) {
+		return Attachment{}, false
+	}
+
+	id := strings.TrimSpace(getAttr(n, "itemid"))
+	if id == "" {
+		id = strings.TrimPrefix(strings.TrimSpace(getAttr(n, "id")), "x_")
+	}
+
+	style := getAttr(n, "style")
+	width := parseHTMLDimension(
+		getAttr(n, "original-width"),
+		getAttr(n, "data-original-width"),
+		getAttr(n, "width"),
+		extractCSSStyleProp(style, "width"),
+	)
+	height := parseHTMLDimension(
+		getAttr(n, "original-height"),
+		getAttr(n, "data-original-height"),
+		getAttr(n, "height"),
+		extractCSSStyleProp(style, "height"),
+	)
+
+	if width <= 0 || height <= 0 {
+		width, height = 0, 0
+	}
+
+	return Attachment{
+		ID:          id,
+		Name:        htmlImageAttachmentName(n),
+		ContentType: normalizeImageScopeMIME(getAttr(n, "itemscope")),
+		URL:         src,
+		Width:       width,
+		Height:      height,
+	}, true
+}
+
+func isHTTPImageURL(raw string) bool {
+	lower := strings.ToLower(raw)
+
+	return strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "http://")
+}
+
+func isTeamsMediaImageURL(raw string) bool {
+	return strings.Contains(raw, "/v1/objects/") || strings.Contains(raw, "/hostedContents/")
+}
+
+func htmlImageAttachmentName(n *html.Node) string {
+	if title := strings.TrimSpace(getAttr(n, "title")); title != "" {
+		return title
+	}
+
+	alt := strings.TrimSpace(getAttr(n, "alt"))
+	if alt == "" || strings.EqualFold(alt, "image") || strings.EqualFold(alt, "picture") {
+		return ""
+	}
+
+	return alt
+}
+
+func normalizeImageScopeMIME(scope string) string {
+	s := strings.ToLower(strings.TrimSpace(scope))
+	if s == "" {
+		return ""
+	}
+
+	if strings.HasPrefix(s, "image/") {
+		return s
+	}
+
+	switch s {
+	case "jpg", "jpeg":
+		return "image/jpeg"
+	case "png":
+		return "image/png"
+	case "gif":
+		return "image/gif"
+	case "webp":
+		return "image/webp"
+	case "bmp":
+		return "image/bmp"
+	case "svg":
+		return "image/svg+xml"
+	default:
+		return ""
+	}
+}
+
+func parseHTMLDimension(candidates ...string) int {
+	for _, raw := range candidates {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			continue
+		}
+
+		if len(s) > 2 && strings.EqualFold(s[len(s)-2:], "px") {
+			s = strings.TrimSpace(s[:len(s)-2])
+		}
+
+		v, err := strconv.ParseFloat(s, 64)
+		if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 || v > math.MaxInt32 {
+			continue
+		}
+
+		n := int(math.Round(v))
+		if n > 0 {
+			return n
+		}
+	}
+
+	return 0
+}
+
+func extractCSSStyleProp(style, prop string) string {
+	if style == "" {
+		return ""
+	}
+
+	for decl := range strings.SplitSeq(style, ";") {
+		k, v, ok := strings.Cut(decl, ":")
+		if !ok {
+			continue
+		}
+
+		if strings.EqualFold(strings.TrimSpace(k), prop) {
+			return strings.TrimSpace(v)
+		}
+	}
+
+	return ""
 }

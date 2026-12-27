@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/sirupsen/logrus"
 )
 
 const (
@@ -90,9 +92,21 @@ type rawFileAttachment struct {
 	FileName  string `json:"fileName"`
 	FileType  string `json:"fileType"`
 	ObjectURL string `json:"objectUrl"`
+	Size      int64  `json:"size"`
+	FileSize  int64  `json:"fileSize"`
+	Width     int    `json:"width"`
+	Height    int    `json:"height"`
 	FileInfo  struct {
-		FileURL string `json:"fileUrl"`
+		FileURL  string `json:"fileUrl"`
+		FileSize int64  `json:"fileSize"`
+		Size     int64  `json:"size"`
 	} `json:"fileInfo"`
+	FilePreview struct {
+		Width         int `json:"width"`
+		Height        int `json:"height"`
+		PreviewWidth  int `json:"previewWidth"`
+		PreviewHeight int `json:"previewHeight"`
+	} `json:"filePreview"`
 }
 
 type sendMessageResponse struct {
@@ -894,6 +908,8 @@ func (c *Client) parseRawChatMessage(raw *rawChatMessage, fallbackConvID string)
 
 	emotions := parseRawEmotions(raw.Properties.Emotions, raw.Emotions)
 
+	c.traceMessageAttachments(raw)
+
 	msg := &ChatMessage{
 		ID:              raw.ID,
 		ClientMessageID: raw.ClientMessageID,
@@ -910,7 +926,7 @@ func (c *Client) parseRawChatMessage(raw *rawChatMessage, fallbackConvID string)
 		DeleteAt:        parseRawMillis(raw.Properties.DeleteTime),
 		Version:         parseRawString(raw.Version),
 		Mentions:        parseRawMentions(raw.Properties.Mentions),
-		Attachments:     parseRawFiles(raw.Properties.Files),
+		Attachments:     mergeAttachments(parseRawFiles(raw.Properties.Files), extractHTMLImageAttachments(raw.Content)),
 		Emotions:        emotions,
 	}
 
@@ -1176,6 +1192,20 @@ func parseRawMentions(raw json.RawMessage) []Mention {
 	return out
 }
 
+func (c *Client) traceMessageAttachments(raw *rawChatMessage) {
+	if c.rootLogger == nil || !c.rootLogger.IsLevelEnabled(logrus.TraceLevel) {
+		return
+	}
+
+	if raw.Properties.Files != "" {
+		c.logger.Tracef("Message %s properties.files: %s", raw.ID, raw.Properties.Files)
+	}
+
+	if strings.Contains(raw.Content, "<img") || strings.Contains(raw.Content, "<IMG") {
+		c.logger.Tracef("Message %s HTML with img: %s", raw.ID, raw.Content)
+	}
+}
+
 func parseRawFiles(raw string) []Attachment {
 	if raw == "" {
 		return nil
@@ -1204,15 +1234,99 @@ func parseRawFiles(raw string) []Attachment {
 			continue
 		}
 
+		size := firstPositiveInt64(f.FileSize, f.Size, f.FileInfo.FileSize, f.FileInfo.Size)
+		width := firstPositiveInt(f.Width, f.FilePreview.Width, f.FilePreview.PreviewWidth)
+		height := firstPositiveInt(f.Height, f.FilePreview.Height, f.FilePreview.PreviewHeight)
+
+		if width <= 0 || height <= 0 {
+			width, height = 0, 0
+		}
+
 		out = append(out, Attachment{
 			ID:          f.ID,
 			Name:        name,
 			ContentType: f.FileType,
 			URL:         sanitizeAttachmentURL(link),
+			Size:        size,
+			Width:       width,
+			Height:      height,
 		})
 	}
 
 	return out
+}
+
+func firstPositiveInt(vals ...int) int {
+	for _, v := range vals {
+		if v > 0 {
+			return v
+		}
+	}
+
+	return 0
+}
+
+func firstPositiveInt64(vals ...int64) int64 {
+	for _, v := range vals {
+		if v > 0 {
+			return v
+		}
+	}
+
+	return 0
+}
+
+func mergeAttachments(base, extra []Attachment) []Attachment {
+	if len(extra) == 0 {
+		return base
+	}
+
+	out := slices.Clone(base)
+
+	for _, att := range extra {
+		if idx := findMatchingAttachment(out, att); idx >= 0 {
+			mergeAttachmentMeta(&out[idx], att)
+
+			continue
+		}
+
+		out = append(out, att)
+	}
+
+	return out
+}
+
+func findMatchingAttachment(list []Attachment, target Attachment) int {
+	for i := range list {
+		if target.ID != "" && list[i].ID == target.ID {
+			return i
+		}
+
+		if target.URL != "" && list[i].URL == target.URL {
+			return i
+		}
+	}
+
+	return -1
+}
+
+func mergeAttachmentMeta(dst *Attachment, src Attachment) {
+	if dst.Name == "" {
+		dst.Name = src.Name
+	}
+
+	if dst.ContentType == "" {
+		dst.ContentType = src.ContentType
+	}
+
+	if dst.Size <= 0 && src.Size > 0 {
+		dst.Size = src.Size
+	}
+
+	if (dst.Width <= 0 || dst.Height <= 0) && src.Width > 0 && src.Height > 0 {
+		dst.Width = src.Width
+		dst.Height = src.Height
+	}
 }
 
 func sanitizeAttachmentURL(raw string) string {
