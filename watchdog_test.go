@@ -267,6 +267,26 @@ func TestHandleSuspendResumeBackdatesDisconnectedAtForCacheFlush(t *testing.T) {
 	if got := c.disconnectedAt.Load(); got != earlier {
 		t.Fatalf("expected earlier disconnectedAt %d preserved, got %d", earlier, got)
 	}
+
+	// Early OS TCP RST before the watchdog tick leaves wsConnected=false with a
+	// post-wake disconnectedAt; handleSuspendResume must still backdate it and
+	// evict idle HTTP sockets without closing any socket.
+	fakeHTTP := &fakeIdleCloserTransport{}
+	c.httpClient = &http.Client{Transport: fakeHTTP}
+	c.wsConnected.Store(false)
+
+	postWake := time.Now().UnixNano()
+	c.disconnectedAt.Store(postWake)
+
+	c.handleSuspendResume(t.Context(), 2*time.Hour, c.watchdogResetSeq.Load())
+
+	if got := c.disconnectedAt.Load(); got >= postWake-int64(time.Hour) {
+		t.Fatalf("expected disconnectedAt backdated past post-wake %d, got %d", postWake, got)
+	}
+
+	if got := fakeHTTP.closed.Load(); got != 1 {
+		t.Fatalf("expected CloseIdleConnections called once on disconnected wake, got %d", got)
+	}
 }
 
 func TestLogoutClosesIdleHTTPConnections(t *testing.T) {

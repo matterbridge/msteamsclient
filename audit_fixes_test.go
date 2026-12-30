@@ -1192,3 +1192,88 @@ func TestInstallTrouterSessionRejectsClosedSession(t *testing.T) {
 		t.Fatal("expected expired installTrouterSession not to publish wsConn")
 	}
 }
+
+func TestRunTrouterSessionClosesRejectedWebSocket(t *testing.T) {
+	// End-to-end runTrouterSession check: when Logout races during establishTrouter,
+	// runTrouterSession must close the unpublished WebSocket without emitting
+	// EventConnected or calling OnWsConnect.
+	var (
+		c4             *Client
+		onWsConnCalled atomic.Bool
+		wsServerClosed = make(chan struct{})
+		srvURL         string
+	)
+
+	upgrader := websocket.Upgrader{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/v4/a"):
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ccid":     "ccid-1",
+				"connId":   "conn-1",
+				"socketio": srvURL,
+				"surl":     srvURL,
+				"ttl":      "43200",
+			})
+		case strings.HasPrefix(r.URL.Path, "/socket.io/1/websocket/"):
+			ws, upErr := upgrader.Upgrade(w, r, nil)
+			if upErr != nil {
+				return
+			}
+
+			defer func() {
+				_ = ws.Close()
+
+				close(wsServerClosed)
+			}()
+
+			for {
+				_, _, rErr := ws.ReadMessage()
+				if rErr != nil {
+					return
+				}
+			}
+		case strings.HasPrefix(r.URL.Path, "/socket.io/1/"):
+			_, _ = w.Write([]byte("sid123:60:60:websocket"))
+		case strings.Contains(r.URL.Path, "/endpoints"):
+			// Simulate Logout completing right before installTrouterSession runs.
+			c4.loggedOut.Store(true)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"id":"ep-1"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	srvURL = srv.URL
+
+	c4 = newAuditAuthClient(t, srv.URL, "")
+	c4.authMu.Lock()
+	c4.tokenState.Endpoints.Trouter = srv.URL
+	c4.authMu.Unlock()
+	c4.OnWsConnect = func() { onWsConnCalled.Store(true) }
+
+	err := c4.runTrouterSession(t.Context(), false)
+	if err == nil {
+		t.Fatal("expected runTrouterSession to fail after Logout during establishTrouter")
+	}
+
+	select {
+	case <-wsServerClosed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected runTrouterSession to close unpublished WebSocket when installTrouterSession rejects it")
+	}
+
+	if c4.WsConnected() || onWsConnCalled.Load() {
+		t.Fatalf("expected no connect state/callback on rejected session, wsConnected=%v onWsConnect=%v",
+			c4.WsConnected(), onWsConnCalled.Load())
+	}
+
+	select {
+	case msg := <-c4.MessageChan:
+		t.Fatalf("expected no MessageChan event on rejected session, got %+v", msg)
+	default:
+	}
+}

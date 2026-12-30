@@ -241,7 +241,9 @@ func (c *Client) runTrouterSession(ctx context.Context, reconnecting bool) error
 	c.wsReconnectMu.Unlock()
 
 	if err != nil {
-		c.closeWS(sess.wsConn)
+		if sess.wsConn != nil {
+			_ = sess.wsConn.Close()
+		}
 
 		return err
 	}
