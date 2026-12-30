@@ -117,6 +117,22 @@ func (c *Client) handleSuspendResume(ctx context.Context, wallDelta time.Duratio
 		c.logger.Warnf("MS Teams wall-clock jump detected (%s, system suspend/resume); forcing reconnect", wallDelta.Round(time.Second))
 	}
 
+	// Backdate disconnectedAt to the pre-sleep wall-clock time before closing
+	// Trouter so flushChannelMemberCacheOnReconnect measures the full suspend
+	// duration instead of trouterSupervisor's post-wake timestamp.
+	if discWall := c.watchdogNow().Round(0).Add(-wallDelta).UnixNano(); discWall > 0 {
+		for {
+			prev := c.disconnectedAt.Load()
+			if prev > 0 && prev <= discWall {
+				break
+			}
+
+			if c.disconnectedAt.CompareAndSwap(prev, discWall) {
+				break
+			}
+		}
+	}
+
 	// Evict stale pooled HTTP sockets before closing Trouter so allocateTrouter
 	// and endpoint registration never reuse a dead pre-sleep connection.
 	c.closeIdleConnections()
