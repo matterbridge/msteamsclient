@@ -28,24 +28,27 @@ import (
 )
 
 const (
-	trouterMinHeartbeatInterval  = 15 * time.Second
-	trouterMaxHeartbeatInterval  = 30 * time.Second
-	trouterKeepaliveInterval     = 45 * time.Second
-	trouterStableDuration        = 30 * time.Second
-	trouterInitialReconnectDelay = 250 * time.Millisecond
-	trouterMinBackoff            = time.Second
-	trouterMaxBackoff            = 30 * time.Second
-	trouterDialTimeout           = 20 * time.Second
-	trouterReadTimeout           = 75 * time.Second
-	trouterWriteTimeout          = 15 * time.Second
-	trouterPollInterval          = 10 * time.Second
-	trouterMaxConsecFailures     = 3
-	trouterTTLRefreshLead        = 5 * time.Minute
-	trouterRolloverTimeout       = 30 * time.Second
-	trouterHandoffOverlap        = time.Second
-	edgeRegistrarURL             = "https://edge.skype.com/registrar/prod/v2/registrations"
-	workRegistrarURL             = "https://teams.microsoft.com/registrar/prod/V2/registrations"
-	trouterRegistrationTTL       = 86400
+	trouterMinHeartbeatInterval    = 15 * time.Second
+	trouterMaxHeartbeatInterval    = 30 * time.Second
+	trouterKeepaliveInterval       = 45 * time.Second
+	trouterStableDuration          = 30 * time.Second
+	trouterInitialReconnectDelay   = 250 * time.Millisecond
+	trouterMinBackoff              = time.Second
+	trouterMaxBackoff              = 30 * time.Second
+	trouterDialTimeout             = 20 * time.Second
+	trouterReadTimeout             = 75 * time.Second
+	trouterWriteTimeout            = 15 * time.Second
+	trouterPollInterval            = 10 * time.Second
+	trouterMaxConsecFailures       = 3
+	trouterTTLRefreshLead          = 5 * time.Minute
+	trouterRolloverTimeout         = 30 * time.Second
+	trouterHandoffOverlap          = time.Second
+	trouterMessageLossStartupGrace = 30 * time.Second
+	trouterMessageLossDedupWindow  = 2 * time.Minute
+	trouterMessageLossCooldown     = 30 * time.Second
+	edgeRegistrarURL               = "https://edge.skype.com/registrar/prod/v2/registrations"
+	workRegistrarURL               = "https://teams.microsoft.com/registrar/prod/V2/registrations"
+	trouterRegistrationTTL         = 86400
 )
 
 var (
@@ -122,6 +125,7 @@ type trouterSession struct {
 	endpointID      string
 	wsConn          *websocket.Conn
 	heartbeatSec    int
+	connectedAt     time.Time
 	expiresAt       time.Time
 	useRegistrar    bool
 	closeCause      atomic.Pointer[error]
@@ -245,6 +249,7 @@ func (c *Client) installTrouterSession(ctx context.Context, sess *trouterSession
 	}
 
 	c.resetSuspendWatchdog()
+	sess.connectedAt = c.watchdogNow()
 	c.wsConn = sess.wsConn
 	c.activeSess = sess
 	c.trouterEPID = sess.endpointID
@@ -271,6 +276,7 @@ func (c *Client) swapTrouterSession(ctx context.Context, oldSess, nextSess *trou
 		return false
 	}
 
+	nextSess.connectedAt = c.watchdogNow()
 	c.wsConn = nextSess.wsConn
 	c.activeSess = nextSess
 	c.trouterEPID = nextSess.endpointID
@@ -1085,20 +1091,28 @@ func (c *Client) readTrouterLoop(ctx context.Context, sess *trouterSession) erro
 
 		c.lastWsActivity.Store(time.Now().Unix())
 
-		frameErr := c.handleSocketIOFrame(sess, string(data))
+		frameErr := c.handleSocketIOFrame(ctx, sess, string(data))
 		if frameErr != nil {
 			return frameErr
 		}
 	}
 }
 
-func (c *Client) handleSocketIOFrame(sess *trouterSession, frame string) error {
+func formatSocketIOAck(msgID string) string {
+	if id, hasDataAck := strings.CutSuffix(msgID, "+"); hasDataAck {
+		return "6:::" + id + "+[]"
+	}
+
+	return "6:::" + msgID
+}
+
+func (c *Client) handleSocketIOFrame(ctx context.Context, sess *trouterSession, frame string) error {
 	if frame == "2" {
 		return c.writeWSFrame(sess.wsConn, "3")
 	}
 
 	if strings.HasPrefix(frame, "42") {
-		c.handleSocketIOEvent(frame[2:])
+		c.handleSocketIOEvent(ctx, sess, frame[2:])
 
 		return nil
 	}
@@ -1130,19 +1144,7 @@ func (c *Client) handleSocketIOFrame(sess *trouterSession, frame string) error {
 	case "3":
 		return c.handleTrouterMessageFrame(sess, data)
 	case "5":
-		if msgID != "" {
-			ackID := strings.TrimSuffix(msgID, "+")
-
-			ackErr := c.writeWSFrame(sess.wsConn, "6:::"+ackID)
-			if ackErr != nil {
-				return ackErr
-			}
-		}
-
-		c.logger.Debugf("Trouter event frame: %s", truncateBody([]byte(data)))
-		c.handleSocketIOEvent(data)
-
-		return nil
+		return c.handleSocketIOEventFrame(ctx, sess, msgID, data)
 	case "6":
 		c.logger.Tracef("Trouter ack frame: %s", frame)
 		c.resolveWsPing(data)
@@ -1185,9 +1187,214 @@ func (c *Client) handleTrouterMessageFrame(sess *trouterSession, payload string)
 	return nil
 }
 
-func (c *Client) handleSocketIOEvent(raw string) {
-	if strings.Contains(raw, "trouter.message_loss") {
-		c.logger.Debug("Trouter signaled message_loss")
+type trouterSocketIOEvent struct {
+	Name string            `json:"name"`
+	Args []json.RawMessage `json:"args"`
+}
+
+type trouterMessageLossArg struct {
+	DroppedIndicators []struct {
+		Tag  string `json:"tag"`
+		ETag string `json:"etag"`
+	} `json:"droppedIndicators"`
+}
+
+func (c *Client) handleSocketIOEventFrame(ctx context.Context, sess *trouterSession, msgID, data string) error {
+	if msgID != "" {
+		ackErr := c.writeWSFrame(sess.wsConn, formatSocketIOAck(msgID))
+		if ackErr != nil {
+			return ackErr
+		}
+
+		c.logger.Debugf("Trouter event frame (id=%s): %s", msgID, truncateBody([]byte(data)))
+	} else {
+		c.logger.Debugf("Trouter event frame: %s", truncateBody([]byte(data)))
+	}
+
+	c.handleSocketIOEvent(ctx, sess, data)
+
+	return nil
+}
+
+func extractMessageLossArg(trimmed string) (json.RawMessage, bool) {
+	switch trimmed[0] {
+	case '{':
+		var ev trouterSocketIOEvent
+
+		err := json.Unmarshal([]byte(trimmed), &ev)
+		if err != nil {
+			return nil, true
+		}
+
+		if ev.Name != "trouter.message_loss" {
+			return nil, false
+		}
+
+		if len(ev.Args) > 0 {
+			return ev.Args[0], true
+		}
+
+		return nil, true
+	case '[':
+		var tuple []json.RawMessage
+
+		err := json.Unmarshal([]byte(trimmed), &tuple)
+		if err != nil || len(tuple) == 0 {
+			return nil, true
+		}
+
+		var name string
+
+		nameErr := json.Unmarshal(tuple[0], &name)
+		if nameErr != nil || name != "trouter.message_loss" {
+			return nil, false
+		}
+
+		if len(tuple) > 1 {
+			return tuple[1], true
+		}
+
+		return nil, true
+	default:
+		return nil, true
+	}
+}
+
+func extractMessageLossKey(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || !strings.Contains(trimmed, "trouter.message_loss") {
+		return "", false
+	}
+
+	argRaw, isLoss := extractMessageLossArg(trimmed)
+	if !isLoss {
+		return "", false
+	}
+
+	if len(argRaw) == 0 {
+		return trimmed, true
+	}
+
+	var arg trouterMessageLossArg
+
+	err := json.Unmarshal(argRaw, &arg)
+	if err != nil || len(arg.DroppedIndicators) == 0 {
+		return trimmed, true
+	}
+
+	parts := make([]string, 0, len(arg.DroppedIndicators))
+	for _, ind := range arg.DroppedIndicators {
+		parts = append(parts, ind.Tag+"="+ind.ETag)
+	}
+
+	slices.Sort(parts)
+
+	return strings.Join(parts, ";"), true
+}
+
+func (c *Client) handleSocketIOEvent(ctx context.Context, sess *trouterSession, raw string) {
+	key, isLoss := extractMessageLossKey(raw)
+	if !isLoss {
+		return
+	}
+
+	c.handleTrouterMessageLoss(ctx, sess, key)
+}
+
+func (c *Client) handleTrouterMessageLoss(ctx context.Context, sess *trouterSession, key string) {
+	now := c.watchdogNow()
+
+	c.msgLossMu.Lock()
+
+	if key != "" && key == c.lastMsgLossKey && now.Sub(c.lastMsgLossAt) < trouterMessageLossDedupWindow {
+		c.msgLossMu.Unlock()
+		c.logger.Trace("Trouter signaled duplicate message_loss; ignoring")
+
+		return
+	}
+
+	c.lastMsgLossKey = key
+	c.lastMsgLossAt = now
+
+	if sess != nil && !sess.connectedAt.IsZero() && now.Sub(sess.connectedAt) < trouterMessageLossStartupGrace {
+		c.msgLossMu.Unlock()
+		c.logger.Debug("Trouter signaled message_loss during post-connect grace window; skipping redundant resync")
+
+		return
+	}
+
+	if c.msgLossResyncing || (!c.lastMsgLossResync.IsZero() && now.Sub(c.lastMsgLossResync) < trouterMessageLossCooldown) {
+		c.msgLossMu.Unlock()
+		c.logger.Debug("Trouter signaled mid-session message_loss during resync cooldown; skipping")
+
+		return
+	}
+
+	c.msgLossResyncing = true
+	c.lastMsgLossResync = now
+	c.msgLossMu.Unlock()
+
+	if ctx.Err() != nil || c.loggedOut.Load() || c.sessionExpired.Load() {
+		c.msgLossMu.Lock()
+		c.msgLossResyncing = false
+		c.msgLossMu.Unlock()
+
+		return
+	}
+
+	c.logger.Warn("Trouter signaled mid-session message_loss; resyncing conversations")
+
+	c.wg.Go(func() {
+		defer func() {
+			c.msgLossMu.Lock()
+			c.msgLossResyncing = false
+			c.msgLossMu.Unlock()
+		}()
+
+		c.resyncAfterMessageLoss(ctx, sess)
+	})
+}
+
+func (c *Client) isMessageLossAborted(ctx context.Context) bool {
+	return ctx.Err() != nil || c.loggedOut.Load() || c.sessionExpired.Load()
+}
+
+func (c *Client) resyncAfterMessageLoss(ctx context.Context, sess *trouterSession) {
+	const maxAttempts = 3
+
+	var err error
+
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		err = c.UpdateChannels(ctx)
+		if err == nil {
+			break
+		}
+
+		if c.isMessageLossAborted(ctx) {
+			return
+		}
+
+		c.logger.Warnf("Trouter message_loss resync: updating channels failed %d/%d: %v", attempt, maxAttempts, err)
+
+		if attempt == maxAttempts {
+			break
+		}
+
+		if sleepContext(ctx, time.Duration(attempt)*2*time.Second) != nil {
+			return
+		}
+	}
+
+	if err != nil || c.isMessageLossAborted(ctx) {
+		return
+	}
+
+	if sess != nil && sess.wsConn != nil && !c.isCurrentWS(sess.wsConn) && !sess.handedOff.Load() {
+		return
+	}
+
+	if c.OnWsConnect != nil {
+		go c.OnWsConnect()
 	}
 }
 
