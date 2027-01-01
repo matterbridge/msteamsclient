@@ -136,6 +136,15 @@ type Client struct {
 	wsMu               sync.RWMutex
 	wsWriteMu          sync.Mutex
 	trouterEventMu     sync.Mutex
+	msgLossMu          sync.Mutex
+	lastMsgLossKey     string
+	lastMsgLossAt      time.Time
+	lastMsgLossResync  time.Time
+	msgLossResyncing   bool
+	msgLossPending     bool
+	msgLossPendingSess *trouterSession
+	msgLossCooldown    time.Duration
+	msgLossRetryBase   time.Duration
 	wsConn             *websocket.Conn
 	activeSess         *trouterSession
 	trouterEPID        string
