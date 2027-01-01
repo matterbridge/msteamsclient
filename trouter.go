@@ -45,7 +45,11 @@ const (
 	trouterRegistrationTTL       = 86400
 )
 
-var errTrouterClosed = errors.New("msteamsclient: trouter websocket closed")
+var (
+	errTrouterClosed           = errors.New("msteamsclient: trouter websocket closed")
+	errTrouterServerDisconnect = errors.New("msteamsclient: trouter server requested disconnect")
+	errSuspendResume           = errors.New("msteamsclient: system suspend/resume")
+)
 
 // ErrRoutineReconnect indicates an expected server- or TTL-initiated Trouter
 // connection recycle rather than an unexpected network or server failure.
@@ -110,14 +114,15 @@ type trouterConvUpdate struct {
 }
 
 type trouterSession struct {
-	alloc        *trouterAllocResponse
-	epid         string
-	endpointID   string
-	wsConn       *websocket.Conn
-	heartbeatSec int
-	expiresAt    time.Time
-	useRegistrar bool
-	closeCause   atomic.Pointer[error]
+	alloc           *trouterAllocResponse
+	epid            string
+	endpointID      string
+	wsConn          *websocket.Conn
+	heartbeatSec    int
+	expiresAt       time.Time
+	useRegistrar    bool
+	closeCause      atomic.Pointer[error]
+	suspendDetected atomic.Bool
 }
 
 // startTrouter spawns the background Trouter v4 supervisor and suspend/resume watchdog goroutines.
@@ -225,6 +230,7 @@ func (c *Client) installTrouterSession(ctx context.Context, sess *trouterSession
 
 	c.resetSuspendWatchdog()
 	c.wsConn = sess.wsConn
+	c.activeSess = sess
 	c.trouterEPID = sess.endpointID
 	c.trouterSURL = sess.alloc.SURL
 	c.wsConnected.Store(true)
@@ -267,6 +273,12 @@ func (c *Client) runTrouterSession(ctx context.Context, reconnecting bool) error
 		c.trouterKeepaliveLoop(sessionCtx, sess)
 	})
 
+	if !sess.useRegistrar {
+		c.wg.Go(func() {
+			c.trouterActiveKeepaliveLoop(sessionCtx, sess.endpointID)
+		})
+	}
+
 	readErr := c.readTrouterLoop(sessionCtx, sess)
 
 	sessionCancel()
@@ -292,7 +304,15 @@ func isRoutineWSCloseError(err error) bool {
 }
 
 func resolveTrouterReadError(sess *trouterSession, readErr error) error {
-	if sess != nil {
+	if sess != nil && sess.suspendDetected.Load() {
+		if readErr == nil || errors.Is(readErr, net.ErrClosed) {
+			return errSuspendResume
+		}
+
+		return readErr
+	}
+
+	if sess != nil && errors.Is(readErr, net.ErrClosed) {
 		if causePtr := sess.closeCause.Load(); causePtr != nil && *causePtr != nil {
 			return *causePtr
 		}
@@ -302,7 +322,7 @@ func resolveTrouterReadError(sess *trouterSession, readErr error) error {
 		return readErr
 	}
 
-	if isRoutineWSCloseError(readErr) {
+	if errors.Is(readErr, errTrouterServerDisconnect) || isRoutineWSCloseError(readErr) {
 		return fmt.Errorf("%w: %w", ErrRoutineReconnect, readErr)
 	}
 
@@ -649,23 +669,36 @@ func (c *Client) sendEndpointActive(ctx context.Context, endpointID string) erro
 	return c.doJSON(ctx, http.MethodPost, reqURL, authSkypeToken, "", payload, nil)
 }
 
-func (c *Client) trouterKeepaliveLoop(ctx context.Context, sess *trouterSession) {
+func (c *Client) trouterActiveKeepaliveLoop(ctx context.Context, endpointID string) {
 	activeTicker := time.NewTicker(trouterKeepaliveInterval)
 	defer activeTicker.Stop()
 
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-activeTicker.C:
+			err := c.sendEndpointActive(ctx, endpointID)
+			if err != nil {
+				c.logger.Debugf("Endpoint /active keepalive failed: %v", err)
+			}
+		}
+	}
+}
+
+func (c *Client) trouterKeepaliveLoop(ctx context.Context, sess *trouterSession) {
 	hbInterval := trouterHeartbeatInterval(sess.heartbeatSec)
 
 	hbTicker := time.NewTicker(hbInterval)
 	defer hbTicker.Stop()
 
-	c.runTrouterKeepaliveLoop(ctx, sess, hbTicker.C, activeTicker.C, c.watchdogNow, hbInterval+suspendWatchdogDrift)
+	c.runTrouterKeepaliveLoop(ctx, sess, hbTicker.C, c.watchdogNow, hbInterval+suspendWatchdogDrift)
 }
 
 func (c *Client) runTrouterKeepaliveLoop(
 	ctx context.Context,
 	sess *trouterSession,
 	hbCh <-chan time.Time,
-	activeCh <-chan time.Time,
 	nowFn func() time.Time,
 	suspendThreshold time.Duration,
 ) {
@@ -680,8 +713,12 @@ func (c *Client) runTrouterKeepaliveLoop(
 			wallDelta := nowWall.Sub(prevWall)
 			prevWall = nowWall
 
+			if suspendThreshold > 0 && wallDelta > suspendThreshold {
+				sess.suspendDetected.Store(true)
+			}
+
 			if !sess.expiresAt.IsZero() && nowWall.After(sess.expiresAt) {
-				if suspendThreshold > 0 && wallDelta > suspendThreshold {
+				if sess.suspendDetected.Load() {
 					c.logger.Debug("Trouter session TTL expired after wall-clock jump; reconnecting")
 					c.closeWS(sess.wsConn)
 				} else {
@@ -701,15 +738,6 @@ func (c *Client) runTrouterKeepaliveLoop(
 				c.closeWS(sess.wsConn)
 
 				return
-			}
-		case <-activeCh:
-			if sess.useRegistrar {
-				continue
-			}
-
-			err := c.sendEndpointActive(ctx, sess.endpointID)
-			if err != nil {
-				c.logger.Debugf("Endpoint /active keepalive failed: %v", err)
 			}
 		}
 	}
@@ -767,7 +795,7 @@ func (c *Client) handleSocketIOFrame(sess *trouterSession, frame string) error {
 
 	switch packetType {
 	case "0":
-		return fmt.Errorf("%w: trouter server requested disconnect", ErrRoutineReconnect)
+		return errTrouterServerDisconnect
 	case "1":
 		c.logger.Debugf("Trouter Socket.IO connected (heartbeat=%ds)", sess.heartbeatSec)
 
@@ -1521,6 +1549,7 @@ func (c *Client) closeSessionWS(sess *trouterSession, cause error) bool {
 	}
 
 	c.wsConn = nil
+	c.activeSess = nil
 	c.wsConnected.Store(false)
 	c.wsMu.Unlock()
 
@@ -1542,6 +1571,7 @@ func (c *Client) closeWS(target *websocket.Conn) {
 	}
 
 	c.wsConn = nil
+	c.activeSess = nil
 	c.wsConnected.Store(false)
 	c.wsMu.Unlock()
 

@@ -1,8 +1,11 @@
 package msteamsclient
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -13,14 +16,20 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-func runTrouterKeepaliveTickTest(t *testing.T, ttlOffset, advanceBy time.Duration) error {
+func runTrouterKeepaliveTickTest(t *testing.T, ttlOffset time.Duration, advances ...time.Duration) error {
 	t.Helper()
 
+	pingSeen := make(chan struct{}, len(advances))
 	conn := dialTestTrouterWSWithHandler(t, func(srvConn *websocket.Conn) {
 		for {
 			_, _, err := srvConn.ReadMessage()
 			if err != nil {
 				return
+			}
+
+			select {
+			case pingSeen <- struct{}{}:
+			default:
 			}
 		}
 	})
@@ -44,10 +53,6 @@ func runTrouterKeepaliveTickTest(t *testing.T, ttlOffset, advanceBy time.Duratio
 		return cur
 	}
 
-	c := New(Credentials{})
-	c.wsConn = conn
-	c.wsConnected.Store(true)
-
 	sess := &trouterSession{
 		wsConn:       conn,
 		heartbeatSec: 30,
@@ -55,23 +60,38 @@ func runTrouterKeepaliveTickTest(t *testing.T, ttlOffset, advanceBy time.Duratio
 		useRegistrar: true,
 	}
 
-	hbCh := make(chan time.Time, 1)
-	activeCh := make(chan time.Time)
+	c := New(Credentials{})
+	c.wsConn = conn
+	c.activeSess = sess
+	c.wsConnected.Store(true)
+
+	hbCh := make(chan time.Time)
 	done := make(chan struct{})
 
 	go func() {
 		defer close(done)
 
-		c.runTrouterKeepaliveLoop(t.Context(), sess, hbCh, activeCh, nowFn, 30*time.Second)
+		c.runTrouterKeepaliveLoop(t.Context(), sess, hbCh, nowFn, 30*time.Second)
 	}()
 
 	<-started
 
-	clockMu.Lock()
-	now = base.Add(advanceBy)
-	clockMu.Unlock()
+	for i, step := range advances {
+		clockMu.Lock()
+		now = now.Add(step)
+		tickTime := now
+		clockMu.Unlock()
 
-	hbCh <- nowFn()
+		hbCh <- tickTime
+
+		if i < len(advances)-1 {
+			select {
+			case <-pingSeen:
+			case <-time.After(2 * time.Second):
+				t.Fatalf("timed out waiting for heartbeat %d ping frame", i+1)
+			}
+		}
+	}
 
 	select {
 	case <-done:
@@ -87,7 +107,7 @@ func runTrouterKeepaliveTickTest(t *testing.T, ttlOffset, advanceBy time.Duratio
 		t.Fatalf("expected keepalive loop to close active socket, wsConn=%v wsConnected=%v", activeConn != nil, c.wsConnected.Load())
 	}
 
-	return resolveTrouterReadError(sess, errors.New("use of closed network connection"))
+	return resolveTrouterReadError(sess, &net.OpError{Op: "read", Err: net.ErrClosed})
 }
 
 func TestTrouterKeepaliveTTLRolloverAndSuspendGuard(t *testing.T) {
@@ -100,8 +120,16 @@ func TestTrouterKeepaliveTTLRolloverAndSuspendGuard(t *testing.T) {
 
 	t.Run("TTL expiry after wall-clock suspend jump is not tagged routine", func(t *testing.T) {
 		resolved := runTrouterKeepaliveTickTest(t, time.Hour, 2*time.Hour)
-		if errors.Is(resolved, ErrRoutineReconnect) {
-			t.Fatalf("expected non-routine error after suspend jump, got %v", resolved)
+		if errors.Is(resolved, ErrRoutineReconnect) || !errors.Is(resolved, errSuspendResume) {
+			t.Fatalf("expected non-routine errSuspendResume after suspend jump, got %v", resolved)
+		}
+	})
+
+	t.Run("suspend jump latched before TTL expiry keeps subsequent TTL close non-routine", func(t *testing.T) {
+		// Tick 1: 5m suspend jump while 10s of TTL remain; Tick 2: normal 20s delta crosses TTL.
+		resolved := runTrouterKeepaliveTickTest(t, 5*time.Minute+10*time.Second, 5*time.Minute, 20*time.Second)
+		if errors.Is(resolved, ErrRoutineReconnect) || !errors.Is(resolved, errSuspendResume) {
+			t.Fatalf("expected latched suspend to keep later TTL close non-routine, got %v", resolved)
 		}
 	})
 
@@ -115,11 +143,12 @@ func TestTrouterKeepaliveTTLRolloverAndSuspendGuard(t *testing.T) {
 			}
 		})
 
+		sess := &trouterSession{wsConn: conn}
+
 		c := New(Credentials{})
 		c.wsConn = conn
+		c.activeSess = sess
 		c.wsConnected.Store(true)
-
-		sess := &trouterSession{wsConn: conn}
 
 		claimed := c.claimSuspendWS()
 		if claimed != conn {
@@ -130,9 +159,67 @@ func TestTrouterKeepaliveTTLRolloverAndSuspendGuard(t *testing.T) {
 			t.Fatal("expected closeSessionWS to return false after socket was already claimed")
 		}
 
-		resolved := resolveTrouterReadError(sess, errors.New("use of closed network connection"))
-		if errors.Is(resolved, ErrRoutineReconnect) {
-			t.Fatalf("expected non-routine error after suspend claim, got %v", resolved)
+		resolved := resolveTrouterReadError(sess, net.ErrClosed)
+		if errors.Is(resolved, ErrRoutineReconnect) || !errors.Is(resolved, errSuspendResume) {
+			t.Fatalf("expected errSuspendResume after suspend claim, got %v", resolved)
+		}
+	})
+}
+
+func TestTrouterResolveReadErrorPrecedence(t *testing.T) {
+	t.Run("racing TTL closeCause never overwrites genuine non-ErrClosed read errors", func(t *testing.T) {
+		sess := &trouterSession{}
+		routineCause := ErrRoutineReconnect
+		sess.closeCause.Store(&routineCause)
+
+		for _, genuine := range []error{
+			&websocket.CloseError{Code: websocket.CloseAbnormalClosure, Text: "unexpected EOF"},
+			io.EOF,
+			context.DeadlineExceeded,
+		} {
+			resolved := resolveTrouterReadError(sess, genuine)
+			if errors.Is(resolved, ErrRoutineReconnect) || !errors.Is(resolved, genuine) {
+				t.Fatalf("expected genuine error %v to be preserved, got %v", genuine, resolved)
+			}
+		}
+
+		// Local net.ErrClosed substitutes the recorded TTL closeCause.
+		resolved := resolveTrouterReadError(sess, &net.OpError{Op: "read", Err: net.ErrClosed})
+		if !errors.Is(resolved, ErrRoutineReconnect) {
+			t.Fatalf("expected net.ErrClosed to substitute closeCause, got %v", resolved)
+		}
+	})
+
+	t.Run("watchdog suspend prevents buffered 1001, 1012, and Socket.IO 0 closes from being routine", func(t *testing.T) {
+		conn := dialTestTrouterWSWithHandler(t, func(srvConn *websocket.Conn) {
+			for {
+				_, _, err := srvConn.ReadMessage()
+				if err != nil {
+					return
+				}
+			}
+		})
+
+		sess := &trouterSession{wsConn: conn}
+
+		c := New(Credentials{})
+		c.wsConn = conn
+		c.activeSess = sess
+		c.wsConnected.Store(true)
+
+		if claimed := c.claimSuspendWS(); claimed != conn {
+			t.Fatalf("expected claimSuspendWS to claim active conn, got %v", claimed)
+		}
+
+		for _, buffered := range []error{
+			&websocket.CloseError{Code: websocket.CloseGoingAway, Text: "going away"},
+			&websocket.CloseError{Code: websocket.CloseServiceRestart, Text: "service restart"},
+			errTrouterServerDisconnect,
+		} {
+			resolved := resolveTrouterReadError(sess, buffered)
+			if errors.Is(resolved, ErrRoutineReconnect) {
+				t.Fatalf("watchdog suspend must prevent %v from being classified routine, got %v", buffered, resolved)
+			}
 		}
 	})
 }
