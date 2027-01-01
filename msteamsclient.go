@@ -141,6 +141,10 @@ type Client struct {
 	lastMsgLossAt      time.Time
 	lastMsgLossResync  time.Time
 	msgLossResyncing   bool
+	msgLossPending     bool
+	msgLossPendingSess *trouterSession
+	msgLossCooldown    time.Duration
+	msgLossRetryBase   time.Duration
 	wsConn             *websocket.Conn
 	activeSess         *trouterSession
 	trouterEPID        string

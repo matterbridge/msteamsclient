@@ -1301,58 +1301,181 @@ func (c *Client) handleSocketIOEvent(ctx context.Context, sess *trouterSession, 
 	c.handleTrouterMessageLoss(ctx, sess, key)
 }
 
+func (c *Client) messageLossCooldown() time.Duration {
+	if c.msgLossCooldown > 0 {
+		return c.msgLossCooldown
+	}
+
+	return trouterMessageLossCooldown
+}
+
+func (c *Client) messageLossRetryDelay(attempt int) time.Duration {
+	base := 2 * time.Second
+	if c.msgLossRetryBase > 0 {
+		base = c.msgLossRetryBase
+	}
+
+	return time.Duration(attempt) * base
+}
+
+func (c *Client) remainingMessageLossCooldownLocked(now time.Time) time.Duration {
+	if c.lastMsgLossResync.IsZero() {
+		return 0
+	}
+
+	cooldown := c.messageLossCooldown()
+	elapsed := now.Sub(c.lastMsgLossResync)
+
+	if elapsed >= 0 && elapsed < cooldown {
+		return cooldown - elapsed
+	}
+
+	return 0
+}
+
 func (c *Client) handleTrouterMessageLoss(ctx context.Context, sess *trouterSession, key string) {
 	now := c.watchdogNow()
 
 	c.msgLossMu.Lock()
 
-	if key != "" && key == c.lastMsgLossKey && now.Sub(c.lastMsgLossAt) < trouterMessageLossDedupWindow {
-		c.msgLossMu.Unlock()
-		c.logger.Trace("Trouter signaled duplicate message_loss; ignoring")
+	if key != "" && key == c.lastMsgLossKey {
+		dedupElapsed := now.Sub(c.lastMsgLossAt)
+		if dedupElapsed >= 0 && dedupElapsed < trouterMessageLossDedupWindow {
+			c.msgLossMu.Unlock()
+			c.logger.Trace("Trouter signaled duplicate message_loss; ignoring")
 
-		return
+			return
+		}
 	}
 
 	c.lastMsgLossKey = key
 	c.lastMsgLossAt = now
 
-	if sess != nil && !sess.connectedAt.IsZero() && now.Sub(sess.connectedAt) < trouterMessageLossStartupGrace {
+	if sess != nil && !sess.connectedAt.IsZero() {
+		graceElapsed := now.Sub(sess.connectedAt)
+		if graceElapsed >= 0 && graceElapsed < trouterMessageLossStartupGrace {
+			c.msgLossMu.Unlock()
+			c.logger.Debug("Trouter signaled message_loss during post-connect grace window; skipping redundant resync")
+
+			return
+		}
+	}
+
+	if c.isMessageLossAborted(ctx) {
 		c.msgLossMu.Unlock()
-		c.logger.Debug("Trouter signaled message_loss during post-connect grace window; skipping redundant resync")
 
 		return
 	}
 
-	if c.msgLossResyncing || (!c.lastMsgLossResync.IsZero() && now.Sub(c.lastMsgLossResync) < trouterMessageLossCooldown) {
+	if c.msgLossResyncing {
+		c.msgLossPending = true
+		c.msgLossPendingSess = sess
 		c.msgLossMu.Unlock()
-		c.logger.Debug("Trouter signaled mid-session message_loss during resync cooldown; skipping")
+		c.logger.Debug("Trouter signaled mid-session message_loss while resync is active; coalescing trailing resync")
 
 		return
 	}
 
+	initialDelay := c.remainingMessageLossCooldownLocked(now)
 	c.msgLossResyncing = true
-	c.lastMsgLossResync = now
+
+	if initialDelay == 0 {
+		c.lastMsgLossResync = now
+	}
+
 	c.msgLossMu.Unlock()
 
-	if ctx.Err() != nil || c.loggedOut.Load() || c.sessionExpired.Load() {
-		c.msgLossMu.Lock()
-		c.msgLossResyncing = false
-		c.msgLossMu.Unlock()
-
-		return
+	if initialDelay > 0 {
+		c.logger.Debugf("Trouter signaled mid-session message_loss during resync cooldown; deferring resync by %s", initialDelay.Round(time.Millisecond))
+	} else {
+		c.logger.Warn("Trouter signaled mid-session message_loss; resyncing conversations")
 	}
 
-	c.logger.Warn("Trouter signaled mid-session message_loss; resyncing conversations")
-
 	c.wg.Go(func() {
-		defer func() {
-			c.msgLossMu.Lock()
-			c.msgLossResyncing = false
-			c.msgLossMu.Unlock()
-		}()
-
-		c.resyncAfterMessageLoss(ctx, sess)
+		c.runMessageLossResyncLoop(ctx, sess, initialDelay)
 	})
+}
+
+func (c *Client) runMessageLossResyncLoop(ctx context.Context, sess *trouterSession, delay time.Duration) {
+	released := false
+
+	defer func() {
+		if released {
+			return
+		}
+
+		c.msgLossMu.Lock()
+		c.msgLossResyncing = false
+		c.msgLossPending = false
+		c.msgLossPendingSess = nil
+		c.msgLossMu.Unlock()
+	}()
+
+	curSess := sess
+	deferred := delay > 0
+
+	for {
+		if delay > 0 {
+			if sleepContext(ctx, delay) != nil || c.isMessageLossAborted(ctx) {
+				return
+			}
+		}
+
+		if deferred {
+			c.msgLossMu.Lock()
+			if c.msgLossPending {
+				curSess = c.msgLossPendingSess
+				c.msgLossPending = false
+				c.msgLossPendingSess = nil
+			}
+
+			c.lastMsgLossResync = c.watchdogNow()
+			c.msgLossMu.Unlock()
+
+			c.logger.Warn("Trouter signaled mid-session message_loss; resyncing conversations")
+		}
+
+		if c.isMessageLossAborted(ctx) {
+			return
+		}
+
+		c.resyncAfterMessageLoss(ctx, curSess)
+
+		if c.isMessageLossAborted(ctx) {
+			return
+		}
+
+		var hasPending bool
+
+		curSess, delay, hasPending = c.takePendingMessageLoss()
+		if !hasPending {
+			released = true
+
+			return
+		}
+
+		deferred = true
+	}
+}
+
+func (c *Client) takePendingMessageLoss() (*trouterSession, time.Duration, bool) {
+	c.msgLossMu.Lock()
+	defer c.msgLossMu.Unlock()
+
+	if !c.msgLossPending {
+		c.msgLossResyncing = false
+		c.msgLossPendingSess = nil
+
+		return nil, 0, false
+	}
+
+	nextSess := c.msgLossPendingSess
+	c.msgLossPending = false
+	c.msgLossPendingSess = nil
+
+	delay := c.remainingMessageLossCooldownLocked(c.watchdogNow())
+
+	return nextSess, delay, true
 }
 
 func (c *Client) isMessageLossAborted(ctx context.Context) bool {
@@ -1370,6 +1493,12 @@ func (c *Client) resyncAfterMessageLoss(ctx context.Context, sess *trouterSessio
 			break
 		}
 
+		if errors.Is(err, ErrAuthExpired) {
+			c.handleSessionExpired(err)
+
+			return
+		}
+
 		if c.isMessageLossAborted(ctx) {
 			return
 		}
@@ -1380,7 +1509,7 @@ func (c *Client) resyncAfterMessageLoss(ctx context.Context, sess *trouterSessio
 			break
 		}
 
-		if sleepContext(ctx, time.Duration(attempt)*2*time.Second) != nil {
+		if sleepContext(ctx, c.messageLossRetryDelay(attempt)) != nil {
 			return
 		}
 	}
