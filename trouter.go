@@ -20,6 +20,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -45,6 +46,10 @@ const (
 )
 
 var errTrouterClosed = errors.New("msteamsclient: trouter websocket closed")
+
+// ErrRoutineReconnect indicates an expected server- or TTL-initiated Trouter
+// connection recycle rather than an unexpected network or server failure.
+var ErrRoutineReconnect = errors.New("msteamsclient: routine connection recycle")
 
 func trouterHeartbeatInterval(heartbeatSec int) time.Duration {
 	d := time.Duration(heartbeatSec/2) * time.Second
@@ -112,6 +117,7 @@ type trouterSession struct {
 	heartbeatSec int
 	expiresAt    time.Time
 	useRegistrar bool
+	closeCause   atomic.Pointer[error]
 }
 
 // startTrouter spawns the background Trouter v4 supervisor and suspend/resume watchdog goroutines.
@@ -262,11 +268,39 @@ func (c *Client) runTrouterSession(ctx context.Context, reconnecting bool) error
 	})
 
 	readErr := c.readTrouterLoop(sessionCtx, sess)
+	readErr = resolveTrouterReadError(sess, readErr)
 
 	c.wsConnected.Store(false)
 
 	if ctx.Err() == nil && c.connected.Load() && !c.sessionExpired.Load() {
 		c.notifyWsDisconnected(readErr)
+	}
+
+	return readErr
+}
+
+func isRoutineWSCloseError(err error) bool {
+	closeErr, ok := errors.AsType[*websocket.CloseError](err)
+	if !ok {
+		return false
+	}
+
+	return closeErr.Code == websocket.CloseGoingAway || closeErr.Code == websocket.CloseServiceRestart
+}
+
+func resolveTrouterReadError(sess *trouterSession, readErr error) error {
+	if sess != nil {
+		if causePtr := sess.closeCause.Load(); causePtr != nil && *causePtr != nil {
+			return *causePtr
+		}
+	}
+
+	if readErr == nil || errors.Is(readErr, ErrRoutineReconnect) {
+		return readErr
+	}
+
+	if isRoutineWSCloseError(readErr) {
+		return fmt.Errorf("%w: %w", ErrRoutineReconnect, readErr)
 	}
 
 	return readErr
@@ -621,14 +655,36 @@ func (c *Client) trouterKeepaliveLoop(ctx context.Context, sess *trouterSession)
 	hbTicker := time.NewTicker(hbInterval)
 	defer hbTicker.Stop()
 
+	c.runTrouterKeepaliveLoop(ctx, sess, hbTicker.C, activeTicker.C, c.watchdogNow, hbInterval+suspendWatchdogDrift)
+}
+
+func (c *Client) runTrouterKeepaliveLoop(
+	ctx context.Context,
+	sess *trouterSession,
+	hbCh <-chan time.Time,
+	activeCh <-chan time.Time,
+	nowFn func() time.Time,
+	suspendThreshold time.Duration,
+) {
+	prevWall := nowFn().Round(0)
+
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-hbTicker.C:
-			if time.Now().After(sess.expiresAt) {
-				c.logger.Debug("Trouter session TTL approaching expiry; reconnecting")
-				c.closeWS(sess.wsConn)
+		case <-hbCh:
+			nowWall := nowFn().Round(0)
+			wallDelta := nowWall.Sub(prevWall)
+			prevWall = nowWall
+
+			if !sess.expiresAt.IsZero() && nowWall.After(sess.expiresAt) {
+				if suspendThreshold > 0 && wallDelta > suspendThreshold {
+					c.logger.Debug("Trouter session TTL expired after wall-clock jump; reconnecting")
+					c.closeWS(sess.wsConn)
+				} else {
+					c.logger.Debug("Trouter session TTL approaching expiry; reconnecting")
+					c.closeSessionWS(sess, fmt.Errorf("%w: trouter session TTL expired", ErrRoutineReconnect))
+				}
 
 				return
 			}
@@ -643,7 +699,7 @@ func (c *Client) trouterKeepaliveLoop(ctx context.Context, sess *trouterSession)
 
 				return
 			}
-		case <-activeTicker.C:
+		case <-activeCh:
 			if sess.useRegistrar {
 				continue
 			}
@@ -708,7 +764,7 @@ func (c *Client) handleSocketIOFrame(sess *trouterSession, frame string) error {
 
 	switch packetType {
 	case "0":
-		return errors.New("msteamsclient: trouter server requested disconnect")
+		return fmt.Errorf("%w: trouter server requested disconnect", ErrRoutineReconnect)
 	case "1":
 		c.logger.Debugf("Trouter Socket.IO connected (heartbeat=%ds)", sess.heartbeatSec)
 
@@ -1441,6 +1497,35 @@ func (c *Client) writeWSFrame(conn *websocket.Conn, frame string) error {
 
 func (c *Client) closeActiveWS() {
 	c.closeWS(nil)
+}
+
+func (c *Client) closeSessionWS(sess *trouterSession, cause error) bool {
+	if sess == nil || sess.wsConn == nil {
+		return false
+	}
+
+	c.wsMu.Lock()
+	conn := c.wsConn
+
+	if conn == nil || conn != sess.wsConn {
+		c.wsMu.Unlock()
+
+		return false
+	}
+
+	if cause != nil {
+		sess.closeCause.CompareAndSwap(nil, &cause)
+	}
+
+	c.wsConn = nil
+	c.wsConnected.Store(false)
+	c.wsMu.Unlock()
+
+	c.failWsPingWaiters(errTrouterClosed)
+
+	_ = conn.Close()
+
+	return true
 }
 
 func (c *Client) closeWS(target *websocket.Conn) {
