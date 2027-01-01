@@ -1,7 +1,11 @@
 package msteamsclient
 
 import (
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -73,6 +77,14 @@ func runTrouterKeepaliveTickTest(t *testing.T, ttlOffset, advanceBy time.Duratio
 	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for keepalive loop to exit")
+	}
+
+	c.wsMu.Lock()
+	activeConn := c.wsConn
+	c.wsMu.Unlock()
+
+	if activeConn != nil || c.wsConnected.Load() {
+		t.Fatalf("expected keepalive loop to close active socket, wsConn=%v wsConnected=%v", activeConn != nil, c.wsConnected.Load())
 	}
 
 	return resolveTrouterReadError(sess, errors.New("use of closed network connection"))
@@ -183,4 +195,124 @@ func TestTrouterRoutineReconnectClassification(t *testing.T) {
 			t.Fatal("expected nil error to remain nil")
 		}
 	})
+}
+
+func newRoutineTrouterTestServer(t *testing.T, closeConn func(*websocket.Conn)) *httptest.Server {
+	t.Helper()
+
+	var srvURL string
+
+	upgrader := websocket.Upgrader{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/v4/a"):
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ccid":     "ccid-1",
+				"socketio": srvURL,
+				"surl":     srvURL,
+				"ttl":      "43200",
+			})
+		case strings.HasPrefix(r.URL.Path, "/socket.io/1/websocket/"):
+			ws, upErr := upgrader.Upgrade(w, r, nil)
+			if upErr != nil {
+				return
+			}
+			defer ws.Close()
+
+			closeConn(ws)
+		case strings.HasPrefix(r.URL.Path, "/socket.io/1/"):
+			_, _ = w.Write([]byte("sid123:60:60:websocket"))
+		case strings.Contains(r.URL.Path, "/endpoints"):
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"id":"ep-1"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	srvURL = srv.URL
+
+	return srv
+}
+
+func assertRoutineDisconnectedEvent(t *testing.T, msgCh <-chan *Message) {
+	t.Helper()
+
+	foundDisc := false
+
+	for len(msgCh) > 0 {
+		msg := <-msgCh
+		if msg.Type == EventDisconnected {
+			foundDisc = true
+
+			if !errors.Is(msg.Err, ErrRoutineReconnect) {
+				t.Fatalf("expected EventDisconnected ErrRoutineReconnect, got %v", msg.Err)
+			}
+		}
+	}
+
+	if !foundDisc {
+		t.Fatal("expected EventDisconnected on MessageChan")
+	}
+}
+
+func TestRunTrouterSessionRoutineDisconnectDelivery(t *testing.T) {
+	cases := []struct {
+		name      string
+		closeConn func(*websocket.Conn)
+	}{
+		{
+			name: "Socket.IO disconnect packet 0",
+			closeConn: func(ws *websocket.Conn) {
+				_ = ws.WriteMessage(websocket.TextMessage, []byte("0::"))
+			},
+		},
+		{
+			name: "WS 1001 Going Away",
+			closeConn: func(ws *websocket.Conn) {
+				_ = ws.WriteControl(
+					websocket.CloseMessage,
+					websocket.FormatCloseMessage(websocket.CloseGoingAway, "edge drain"),
+					time.Now().Add(time.Second),
+				)
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := newRoutineTrouterTestServer(t, tc.closeConn)
+
+			c := newAuditAuthClient(t, srv.URL, "")
+			c.connected.Store(true)
+			c.authMu.Lock()
+			c.tokenState.Endpoints.Trouter = srv.URL
+			c.authMu.Unlock()
+
+			discCh := make(chan error, 1)
+			c.OnWsDisconnect = func(err error) {
+				discCh <- err
+			}
+
+			err := c.runTrouterSession(t.Context(), false)
+			c.wg.Wait()
+
+			if !errors.Is(err, ErrRoutineReconnect) {
+				t.Fatalf("expected runTrouterSession to return ErrRoutineReconnect, got %v", err)
+			}
+
+			select {
+			case cbErr := <-discCh:
+				if !errors.Is(cbErr, ErrRoutineReconnect) {
+					t.Fatalf("expected OnWsDisconnect ErrRoutineReconnect, got %v", cbErr)
+				}
+			default:
+				t.Fatal("expected OnWsDisconnect callback to be invoked")
+			}
+
+			assertRoutineDisconnectedEvent(t, c.MessageChan)
+		})
+	}
 }

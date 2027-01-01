@@ -268,6 +268,9 @@ func (c *Client) runTrouterSession(ctx context.Context, reconnecting bool) error
 	})
 
 	readErr := c.readTrouterLoop(sessionCtx, sess)
+
+	sessionCancel()
+	c.closeWS(sess.wsConn)
 	readErr = resolveTrouterReadError(sess, readErr)
 
 	c.wsConnected.Store(false)
