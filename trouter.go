@@ -430,6 +430,10 @@ func (c *Client) fallbackTrouterTTLExpiry(sess *trouterSession) {
 }
 
 func (c *Client) handleRolloverEstablishError(oldSessCtx context.Context, oldSess *trouterSession, err error) {
+	if c.loggedOut.Load() {
+		return
+	}
+
 	if errors.Is(err, ErrAuthExpired) {
 		if oldSess != nil {
 			oldSess.closeCause.CompareAndSwap(nil, &err)
@@ -440,7 +444,7 @@ func (c *Client) handleRolloverEstablishError(oldSessCtx context.Context, oldSes
 		return
 	}
 
-	if oldSessCtx.Err() != nil || c.loggedOut.Load() || c.sessionExpired.Load() {
+	if oldSessCtx.Err() != nil || c.sessionExpired.Load() {
 		return
 	}
 
@@ -451,8 +455,8 @@ func (c *Client) handleRolloverEstablishError(oldSessCtx context.Context, oldSes
 		return
 	}
 
-	c.logger.Debugf("Proactive Trouter TTL rollover failed (%v); falling back to reconnect", err)
-	c.fallbackTrouterTTLExpiry(oldSess)
+	c.logger.Warnf("Proactive Trouter TTL rollover failed (%v); falling back to reconnect", err)
+	c.closeSessionWS(oldSess, fmt.Errorf("msteamsclient: proactive trouter TTL rollover failed: %w", err))
 }
 
 func (c *Client) waitTrouterHandoffOverlap(oldSessCtx, nextCtx context.Context, nextExited <-chan struct{}) {

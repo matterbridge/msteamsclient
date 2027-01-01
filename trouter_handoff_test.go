@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -58,14 +59,24 @@ func (h *handoffWSConn) close() {
 }
 
 type handoffTestServer struct {
-	srv           *httptest.Server
-	url           string
-	conns         chan *handoffWSConn
-	allocCount    atomic.Int32
-	convSyncCount atomic.Int32
-	onAlloc       func(attempt int, w http.ResponseWriter, r *http.Request) bool
-	onConvSync    func(w http.ResponseWriter, r *http.Request) bool
-	autoAckPings  atomic.Bool
+	srv            *httptest.Server
+	url            string
+	conns          chan *handoffWSConn
+	allocCount     atomic.Int32
+	endpointCount  atomic.Int32
+	registrarCount atomic.Int32
+	convSyncCount  atomic.Int32
+	onAlloc        func(attempt int, w http.ResponseWriter, r *http.Request) bool
+	onEndpoint     func(attempt int, w http.ResponseWriter, r *http.Request) bool
+	onConvSync     func(w http.ResponseWriter, r *http.Request) bool
+	registrarOK    atomic.Bool
+	autoAckPings   atomic.Bool
+}
+
+type handoffRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f handoffRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
 }
 
 func newHandoffTestServer(t *testing.T) *handoffTestServer {
@@ -116,6 +127,11 @@ func newHandoffTestServer(t *testing.T) *handoffTestServer {
 		case strings.HasPrefix(r.URL.Path, "/socket.io/1/"):
 			_, _ = w.Write([]byte("sid123:60:60:websocket"))
 		case strings.Contains(r.URL.Path, "/endpoints"):
+			attempt := int(h.endpointCount.Add(1))
+			if h.onEndpoint != nil && h.onEndpoint(attempt, w, r) {
+				return
+			}
+
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(`{"id":"ep-1"}`))
 		case strings.Contains(r.URL.Path, "/conversations"):
@@ -236,15 +252,41 @@ func (f *fakeClockTicker) waitTicker(t *testing.T) chan time.Time {
 	}
 }
 
-func newHandoffTestClient(t *testing.T, srvURL string, clock *fakeClockTicker) *Client {
+func newHandoffTestClient(t *testing.T, srv *handoffTestServer, clock *fakeClockTicker) *Client {
 	t.Helper()
 
-	c := newAuditAuthClient(t, srvURL, "")
+	c := newAuditAuthClient(t, srv.url, "")
 	c.connected.Store(true)
 	c.watchdogClock = clock.nowFn
 	c.trouterTickerFn = clock.newTicker
+
+	baseRT := srv.srv.Client().Transport
+	c.httpClient.Transport = handoffRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host == "teams.microsoft.com" || r.URL.Host == "edge.skype.com" {
+			srv.registrarCount.Add(1)
+
+			if srv.registrarOK.Load() {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader(`{}`)),
+					Header:     http.Header{"Content-Type": {"application/json"}},
+					Request:    r,
+				}, nil
+			}
+
+			return &http.Response{
+				StatusCode: http.StatusNotFound,
+				Body:       io.NopCloser(strings.NewReader("mock registrar disabled")),
+				Header:     make(http.Header),
+				Request:    r,
+			}, nil
+		}
+
+		return baseRT.RoundTrip(r)
+	})
+
 	c.authMu.Lock()
-	c.tokenState.Endpoints.Trouter = srvURL
+	c.tokenState.Endpoints.Trouter = srv.url
 	c.authMu.Unlock()
 
 	return c
@@ -382,7 +424,7 @@ func verifyOverlapDualDelivery(t *testing.T, c *Client, conn1, conn2 *handoffWSC
 func TestTrouterMakeBeforeBreakSeamlessRollover(t *testing.T) {
 	srv := newHandoffTestServer(t)
 	clock := newFakeClockTicker(time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC))
-	c := newHandoffTestClient(t, srv.url, clock)
+	c := newHandoffTestClient(t, srv, clock)
 
 	overlapEntered := make(chan struct{}, 2)
 	overlapRelease := make(chan struct{})
@@ -711,7 +753,7 @@ func TestTrouterRolloverFallbackTransientError(t *testing.T) {
 	}
 
 	clock := newFakeClockTicker(time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC))
-	c := newHandoffTestClient(t, srv.url, clock)
+	c := newHandoffTestClient(t, srv, clock)
 
 	discCh := make(chan error, 2)
 	c.OnWsDisconnect = func(err error) { discCh <- err }
@@ -732,8 +774,12 @@ func TestTrouterRolloverFallbackTransientError(t *testing.T) {
 
 	c.wg.Wait()
 
-	if !errors.Is(runErr, ErrRoutineReconnect) {
-		t.Fatalf("expected ErrRoutineReconnect fallback, got %v", runErr)
+	if errors.Is(runErr, ErrRoutineReconnect) {
+		t.Fatalf("expected failed proactive rollover not to be classified as ErrRoutineReconnect, got %v", runErr)
+	}
+
+	if !strings.Contains(runErr.Error(), "HTTP 503") {
+		t.Fatalf("expected root-cause HTTP 503 error to be preserved, got %v", runErr)
 	}
 
 	if len(discCh) != 1 {
@@ -741,11 +787,14 @@ func TestTrouterRolloverFallbackTransientError(t *testing.T) {
 	}
 
 	cbErr := <-discCh
-	if !errors.Is(cbErr, ErrRoutineReconnect) {
-		t.Fatalf("expected OnWsDisconnect ErrRoutineReconnect, got %v", cbErr)
+	if errors.Is(cbErr, ErrRoutineReconnect) || !strings.Contains(cbErr.Error(), "HTTP 503") {
+		t.Fatalf("expected OnWsDisconnect to carry non-routine HTTP 503 error, got %v", cbErr)
 	}
 
-	assertRoutineDisconnectedEvent(t, c.MessageChan)
+	discEv := waitForMessageType(t, c.MessageChan, EventDisconnected)
+	if errors.Is(discEv.Err, ErrRoutineReconnect) || !strings.Contains(discEv.Err.Error(), "HTTP 503") {
+		t.Fatalf("expected EventDisconnected to carry non-routine HTTP 503 error, got %v", discEv.Err)
+	}
 }
 
 func TestTrouterRolloverFallbackAuthExpired(t *testing.T) {
@@ -761,7 +810,7 @@ func TestTrouterRolloverFallbackAuthExpired(t *testing.T) {
 	}
 
 	clock := newFakeClockTicker(time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC))
-	c := newHandoffTestClient(t, srv.url, clock)
+	c := newHandoffTestClient(t, srv, clock)
 
 	var discCount atomic.Int32
 
@@ -830,7 +879,7 @@ func TestTrouterRolloverDeferredWhileResyncPending(t *testing.T) {
 	}
 
 	clock := newFakeClockTicker(time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC))
-	c := newHandoffTestClient(t, srv.url, clock)
+	c := newHandoffTestClient(t, srv, clock)
 
 	runDone := make(chan error, 1)
 	go func() {
@@ -873,7 +922,7 @@ func TestTrouterRolloverRaceSuspendMidDial(t *testing.T) {
 	}
 
 	clock := newFakeClockTicker(time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC))
-	c := newHandoffTestClient(t, srv.url, clock)
+	c := newHandoffTestClient(t, srv, clock)
 
 	runDone := make(chan error, 1)
 	go func() {
@@ -916,7 +965,7 @@ func TestTrouterRolloverRaceSuspendMidDial(t *testing.T) {
 func TestTrouterRolloverRaceSuspendDuringOverlap(t *testing.T) {
 	srv := newHandoffTestServer(t)
 	clock := newFakeClockTicker(time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC))
-	c := newHandoffTestClient(t, srv.url, clock)
+	c := newHandoffTestClient(t, srv, clock)
 
 	overlapEntered := make(chan struct{})
 	overlapExited := make(chan struct{})
@@ -973,7 +1022,7 @@ func TestTrouterRolloverRaceSuspendDuringOverlap(t *testing.T) {
 func TestTrouterRolloverRaceEarlyOldSocketCloseDuringOverlap(t *testing.T) {
 	srv := newHandoffTestServer(t)
 	clock := newFakeClockTicker(time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC))
-	c := newHandoffTestClient(t, srv.url, clock)
+	c := newHandoffTestClient(t, srv, clock)
 
 	overlapEntered := make(chan struct{})
 	overlapExited := make(chan struct{})
@@ -1047,7 +1096,7 @@ func TestTrouterRolloverRaceEarlyOldSocketCloseDuringOverlap(t *testing.T) {
 func TestTrouterRolloverRaceLogoutDuringOverlap(t *testing.T) {
 	srv := newHandoffTestServer(t)
 	clock := newFakeClockTicker(time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC))
-	c := newHandoffTestClient(t, srv.url, clock)
+	c := newHandoffTestClient(t, srv, clock)
 
 	overlapEntered := make(chan struct{})
 
@@ -1116,7 +1165,7 @@ func TestTrouterRolloverRaceAbnormalCloseBeforeSwap(t *testing.T) {
 	}
 
 	clock := newFakeClockTicker(time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC))
-	c := newHandoffTestClient(t, srv.url, clock)
+	c := newHandoffTestClient(t, srv, clock)
 
 	runDone := make(chan error, 1)
 	go func() {
@@ -1163,7 +1212,7 @@ func TestTrouterRolloverWsPingIsolation(t *testing.T) {
 	srv.autoAckPings.Store(false)
 
 	clock := newFakeClockTicker(time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC))
-	c := newHandoffTestClient(t, srv.url, clock)
+	c := newHandoffTestClient(t, srv, clock)
 
 	overlapEntered := make(chan struct{})
 	overlapRelease := make(chan struct{})
@@ -1244,4 +1293,186 @@ func TestTrouterRolloverWsPingIsolation(t *testing.T) {
 	_ = waitRunDone(t, runDone, "runTrouterSession shutdown")
 
 	c.wg.Wait()
+}
+
+func TestTrouterMakeBeforeBreakRegistrarMode(t *testing.T) {
+	srv := newHandoffTestServer(t)
+	srv.registrarOK.Store(true)
+
+	clock := newFakeClockTicker(time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC))
+	c := newHandoffTestClient(t, srv, clock)
+
+	c.trouterOverlapWait = func(context.Context, context.Context, <-chan struct{}) {}
+
+	var discCount atomic.Int32
+
+	c.OnWsDisconnect = func(error) { discCount.Add(1) }
+
+	runCtx, cancelRun := context.WithCancel(t.Context())
+	runDone := make(chan error, 1)
+
+	go func() {
+		runDone <- c.runTrouterSession(runCtx, false)
+	}()
+
+	conn1 := srv.waitConn(t)
+	tick1 := clock.waitTicker(t)
+
+	waitForMessageType(t, c.MessageChan, EventConnected)
+
+	tick1 <- clock.advance(35 * time.Second)
+
+	conn2 := srv.waitConn(t)
+	_ = clock.waitTicker(t)
+
+	waitSignal(t, conn1.closed, "conn1 close after registrar rollover")
+
+	conn2.mustSendText(t, buildTrouterNewMessageFrame(t, 30, rawChatMessage{
+		ID:             "m-registrar",
+		ConversationID: "19:reg@thread.tacv2",
+		From:           "https://msg/contacts/8:orgid:alice",
+		IMDisplayName:  "Alice",
+		MessageType:    "Text",
+		Content:        "via registrar",
+	}))
+
+	ev := waitForMessageType(t, c.MessageChan, EventPosted)
+	if ev.Post.ID != "m-registrar" {
+		t.Fatalf("expected m-registrar, got %q", ev.Post.ID)
+	}
+
+	cancelRun()
+	c.closeActiveWS()
+
+	_ = waitRunDone(t, runDone, "registrar runTrouterSession shutdown")
+
+	c.wg.Wait()
+
+	if got := srv.registrarCount.Load(); got != 2 {
+		t.Fatalf("expected 2 registrar registrations (initial + rollover), got %d", got)
+	}
+
+	if got := srv.endpointCount.Load(); got != 0 {
+		t.Fatalf("expected 0 legacy /endpoints calls in registrar mode, got %d", got)
+	}
+
+	if got := discCount.Load(); got != 0 {
+		t.Fatalf("expected 0 OnWsDisconnect calls, got %d", got)
+	}
+}
+
+func TestTrouterRolloverRaceSwapRejectedClosesReplacement(t *testing.T) {
+	srv := newHandoffTestServer(t)
+	ep2Started := make(chan struct{})
+	ep2Release := make(chan struct{})
+
+	srv.onEndpoint = func(attempt int, _ http.ResponseWriter, _ *http.Request) bool {
+		// Initial session invokes PUT /endpoints (1) + POST /active (2);
+		// rollover invokes PUT /endpoints (3) after conn2 has already been dialed.
+		if attempt == 3 {
+			close(ep2Started)
+			<-ep2Release
+		}
+
+		return false
+	}
+
+	clock := newFakeClockTicker(time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC))
+	c := newHandoffTestClient(t, srv, clock)
+
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- c.runTrouterSession(t.Context(), false)
+	}()
+
+	conn1 := srv.waitConn(t)
+	tick1 := clock.waitTicker(t)
+
+	waitForMessageType(t, c.MessageChan, EventConnected)
+
+	tick1 <- clock.advance(35 * time.Second)
+
+	// Wait until conn2 is dialed and establishTrouter reaches PUT /endpoints.
+	conn2 := srv.waitConn(t)
+	waitSignal(t, ep2Started, "replacement /endpoints start")
+
+	// Claim suspend without closing conn1 yet so oldSessCtx stays live while
+	// establishTrouter completes and enters swapTrouterSession.
+	claimed := c.claimSuspendWS()
+	if claimed == nil {
+		t.Fatal("expected claimSuspendWS to claim conn1")
+	}
+
+	close(ep2Release)
+
+	// swapTrouterSession must reject conn2 and close it immediately.
+	waitSignal(t, conn2.closed, "rejected replacement conn2 close")
+
+	_ = claimed.Close()
+
+	runErr := waitRunDone(t, runDone, "runTrouterSession after rejected swap")
+
+	c.wg.Wait()
+
+	waitSignal(t, conn1.closed, "conn1 close")
+
+	if errors.Is(runErr, ErrRoutineReconnect) || !errors.Is(runErr, errSuspendResume) {
+		t.Fatalf("expected errSuspendResume after rejected swap, got %v", runErr)
+	}
+}
+
+func TestTrouterRolloverRaceNewSocketFailsDuringOverlap(t *testing.T) {
+	srv := newHandoffTestServer(t)
+	clock := newFakeClockTicker(time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC))
+	c := newHandoffTestClient(t, srv, clock)
+
+	overlapEntered := make(chan struct{})
+	overlapExited := make(chan struct{})
+
+	c.trouterOverlapWait = func(oldSessCtx, nextCtx context.Context, nextExited <-chan struct{}) {
+		close(overlapEntered)
+
+		select {
+		case <-oldSessCtx.Done():
+		case <-nextCtx.Done():
+		case <-nextExited:
+		}
+
+		close(overlapExited)
+	}
+
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- c.runTrouterSession(t.Context(), false)
+	}()
+
+	conn1 := srv.waitConn(t)
+	tick1 := clock.waitTicker(t)
+
+	waitForMessageType(t, c.MessageChan, EventConnected)
+
+	tick1 <- clock.advance(35 * time.Second)
+
+	conn2 := srv.waitConn(t)
+	_ = clock.waitTicker(t)
+
+	waitSignal(t, overlapEntered, "overlap entry")
+
+	// Server abruptly drops conn2 during overlap while conn1 is still open.
+	conn2.close()
+
+	waitSignal(t, overlapExited, "overlap abort on conn2 failure")
+	waitSignal(t, conn1.closed, "conn1 close after conn2 failure")
+
+	runErr := waitRunDone(t, runDone, "runTrouterSession after conn2 failure")
+
+	c.wg.Wait()
+
+	if errors.Is(runErr, ErrRoutineReconnect) {
+		t.Fatalf("expected non-routine error on abnormal conn2 close during overlap, got %v", runErr)
+	}
+
+	if c.WsConnected() {
+		t.Fatal("expected WsConnected() false after conn2 failure")
+	}
 }
