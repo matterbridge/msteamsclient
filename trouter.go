@@ -737,11 +737,12 @@ func (c *Client) dialTrouterWS(ctx context.Context, alloc *trouterAllocResponse,
 	}
 
 	if err != nil {
+		cleanErr := sanitizeRequestError(err)
 		if statusCode != 0 {
-			return nil, 0, fmt.Errorf("msteamsclient: trouter websocket dial failed (status=%d): %w", statusCode, err)
+			return nil, 0, fmt.Errorf("msteamsclient: trouter websocket dial failed (status=%d): %w", statusCode, cleanErr)
 		}
 
-		return nil, 0, fmt.Errorf("msteamsclient: trouter websocket dial failed: %w", err)
+		return nil, 0, fmt.Errorf("msteamsclient: trouter websocket dial failed: %w", cleanErr)
 	}
 
 	return conn, heartbeatSec, nil
@@ -932,7 +933,7 @@ func (c *Client) trouterActiveKeepaliveLoop(ctx context.Context, endpointID stri
 			return
 		case <-activeTicker.C:
 			err := c.sendEndpointActive(ctx, endpointID)
-			if err != nil {
+			if err != nil && c.debugEnabled() {
 				c.logger.Debugf("Endpoint /active keepalive failed: %v", c.redactErr(err))
 			}
 		}
@@ -1065,7 +1066,10 @@ func (c *Client) runTrouterKeepaliveLoopWithRollover(
 
 			err := c.writeWSFrame(sess.wsConn, pingFrame)
 			if err != nil {
-				c.logger.Debugf("Trouter heartbeat write failed: %v", c.redactErr(err))
+				if c.debugEnabled() {
+					c.logger.Debugf("Trouter heartbeat write failed: %v", c.redactErr(err))
+				}
+
 				c.closeWS(sess.wsConn)
 
 				return
@@ -1117,26 +1121,29 @@ func (c *Client) handleSocketIOFrame(ctx context.Context, sess *trouterSession, 
 		return nil
 	}
 
-	parts := strings.SplitN(frame, ":", 4)
-	if len(parts) < 2 {
-		c.logger.Debugf("Trouter unhandled frame: %s", c.redactFrame(frame))
+	packetType, rest, ok := strings.Cut(frame, ":")
+	if !ok {
+		if c.debugEnabled() {
+			c.logger.Debugf("Trouter unhandled frame: %s", c.redactFrame(frame))
+		}
 
 		return nil
 	}
 
-	packetType := parts[0]
-	msgID := parts[1]
-	data := ""
+	msgID, rest, ok := strings.Cut(rest, ":")
 
-	if len(parts) == 4 {
-		data = parts[3]
+	data := ""
+	if ok {
+		_, data, _ = strings.Cut(rest, ":")
 	}
 
 	switch packetType {
 	case "0":
 		return errTrouterServerDisconnect
 	case "1":
-		c.logger.Debugf("Trouter Socket.IO connected (heartbeat=%ds)", sess.heartbeatSec)
+		if c.debugEnabled() {
+			c.logger.Debugf("Trouter Socket.IO connected (heartbeat=%ds)", sess.heartbeatSec)
+		}
 
 		return nil
 	case "2":
@@ -1146,12 +1153,17 @@ func (c *Client) handleSocketIOFrame(ctx context.Context, sess *trouterSession, 
 	case "5":
 		return c.handleSocketIOEventFrame(ctx, sess, msgID, data)
 	case "6":
-		c.logger.Tracef("Trouter ack frame: %s", c.redactContent(frame))
+		if c.traceEnabled() {
+			c.logger.Tracef("Trouter ack frame: %s", c.redactContent(frame))
+		}
+
 		c.resolveWsPing(data)
 
 		return nil
 	default:
-		c.logger.Debugf("Trouter unhandled frame: %s", c.redactFrame(frame))
+		if c.debugEnabled() {
+			c.logger.Debugf("Trouter unhandled frame: %s", c.redactFrame(frame))
+		}
 
 		return nil
 	}
@@ -1162,12 +1174,16 @@ func (c *Client) handleTrouterMessageFrame(sess *trouterSession, payload string)
 
 	err := json.Unmarshal([]byte(payload), &env)
 	if err != nil {
-		c.logger.Tracef("Ignoring non-JSON trouter frame: %v", c.redactErr(err))
+		if c.traceEnabled() {
+			c.logger.Tracef("Ignoring non-JSON trouter frame: %v", c.redactErr(err))
+		}
 
 		return nil
 	}
 
-	c.logger.Debugf("Trouter message frame: id=%d method=%s url=%s body_len=%d", env.ID, env.Method, c.redactTrouterURL(env.URL), len(env.Body))
+	if c.debugEnabled() {
+		c.logger.Debugf("Trouter message frame: id=%d method=%s url=%s body_len=%d", env.ID, env.Method, c.redactTrouterURL(env.URL), len(env.Body))
+	}
 
 	if env.ID != 0 {
 		ack := fmt.Sprintf(`3:::{"id":%d,"status":200,"headers":{},"body":""}`, env.ID)
@@ -1206,8 +1222,10 @@ func (c *Client) handleSocketIOEventFrame(ctx context.Context, sess *trouterSess
 			return ackErr
 		}
 
-		c.logger.Debugf("Trouter event frame (id=%s): %s", msgID, c.redactFrame(data))
-	} else {
+		if c.debugEnabled() {
+			c.logger.Debugf("Trouter event frame (id=%s): %s", msgID, c.redactFrame(data))
+		}
+	} else if c.debugEnabled() {
 		c.logger.Debugf("Trouter event frame: %s", c.redactFrame(data))
 	}
 
@@ -1537,7 +1555,9 @@ func (c *Client) dispatchTrouterBody(headers map[string]any, rawBody json.RawMes
 
 	err := json.Unmarshal(bodyBytes, &payload)
 	if err != nil {
-		c.logger.Debugf("Failed to decode trouter body JSON: %v", c.redactErr(err))
+		if c.debugEnabled() {
+			c.logger.Debugf("Failed to decode trouter body JSON: %v", c.redactErr(err))
+		}
 
 		return
 	}
@@ -2225,7 +2245,9 @@ func (c *Client) pollConversationsDelta(ctx context.Context) {
 
 	err := c.UpdateChannels(ctx)
 	if err != nil {
-		c.logger.Debugf("Poll fallback UpdateChannels failed: %v", c.redactErr(err))
+		if c.debugEnabled() {
+			c.logger.Debugf("Poll fallback UpdateChannels failed: %v", c.redactErr(err))
+		}
 
 		return
 	}
@@ -2587,8 +2609,8 @@ func (c *Client) emitMessage(msg *Message) bool {
 	case c.MessageChan <- msg:
 		return true
 	default:
-		if msg.Type != EventTyping && msg.Type != EventClearTyping {
-			c.logger.Warnf("MessageChan full, dropping %s event for %s", msg.Type, msg.Channel)
+		if msg.Type != EventTyping && msg.Type != EventClearTyping && c.warnEnabled() {
+			c.logger.Warnf("MessageChan full, dropping %s event for %s", msg.Type, c.redactChannelID(msg.Channel))
 		}
 
 		return false

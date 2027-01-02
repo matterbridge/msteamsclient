@@ -412,7 +412,9 @@ func (c *Client) fetchCSATeams(ctx context.Context, ep RegionEndpoints) (map[str
 
 	err := c.doJSON(ctx, http.MethodGet, csaURL, authSkypeAndBearer, ScopeChatsvcAgg, nil, &resp)
 	if err != nil {
-		c.logger.Debugf("CSA teams/users/me sync skipped or unavailable: %v", c.redactErr(err))
+		if c.debugEnabled() {
+			c.logger.Debugf("CSA teams/users/me sync skipped or unavailable: %v", c.redactErr(err))
+		}
 
 		return teams, channels, chatMembers, false
 	}

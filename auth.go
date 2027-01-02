@@ -735,7 +735,9 @@ func (c *Client) exchangeSkypeToken(ctx context.Context, spacesToken string) err
 			return nil
 		}
 
-		c.logger.Debugf("Work authsvc failed under auto account detection (%v); trying consumer authz", c.redactErr(err))
+		if c.debugEnabled() {
+			c.logger.Debugf("Work authsvc failed under auto account detection (%v); trying consumer authz", c.redactErr(err))
+		}
 
 		consumerErr := c.exchangeConsumerSkypeToken(ctx, spacesToken)
 		if consumerErr != nil {

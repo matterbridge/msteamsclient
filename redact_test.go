@@ -3,9 +3,12 @@ package msteamsclient
 import (
 	"bytes"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/sirupsen/logrus"
@@ -192,4 +195,221 @@ type msteamsRoundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f msteamsRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
 	return f(r)
+}
+
+func TestMsTeamsSanitizeRequestErrorAndPathRedaction(t *testing.T) {
+	sentinel := errors.New("teams auth sentinel")
+	dirtyURL := "https://" + "alice:tokval" + "@trouter.teams.microsoft.com/v1/threads/19:room@thread.v2/members/8:live:alice?surl=tok#frag"
+	dirty := &url.Error{Op: "Get", URL: dirtyURL, Err: sentinel}
+
+	wrapped := fmt.Errorf("dial failed (%w): %w", sentinel, dirty)
+
+	sanitized := sanitizeRequestError(wrapped)
+	if !strings.Contains(sanitized.Error(), "dial failed") {
+		t.Fatalf("wrapped error lost outer context: %s", sanitized.Error())
+	}
+
+	for _, leaked := range []string{"tokval", "surl=tok", "frag"} {
+		if strings.Contains(sanitized.Error(), leaked) {
+			t.Fatalf("wrapped error leaked %q: %s", leaked, sanitized.Error())
+		}
+	}
+
+	if !errors.Is(sanitized, sentinel) {
+		t.Fatalf("wrapped error lost sentinel")
+	}
+
+	if got := sanitizeURLForErr("https://" + "alice:tokval" + "@example.com/p?q=1#frag"); got != "https://example.com/p" {
+		t.Fatalf("sanitizeURLForErr = %q", got)
+	}
+
+	pathChecks := []struct {
+		level  int32
+		path   string
+		forbid string
+		want   string
+	}{
+		{redactLevelUsers, "/v1/threads/19:room@thread.v2/members/8:live:alice", "alice", "19:room@thread.v2"},
+		{redactLevelUsers, "/v1/users/ME/conversations/19:u1_u2@unq.gbl.spaces/messages", "unq.gbl.spaces", "/conversations/[redacted]/messages"},
+		{redactLevelUsers, "/users/8:live:alice/profilepicturev2", "alice", "/users/[redacted]/profilepicturev2"},
+		{redactLevelAll, "/v1/threads/19:room@thread.v2/members/8:live:alice", "19:room@thread.v2", "/threads/[redacted]/members/[redacted]"},
+		{redactLevelAll, "/contoso-tenant-id/oauth2/v2.0/token", "contoso-tenant-id", "/[redacted]/oauth2/v2.0/token"},
+		{redactLevelAll, "/common/oauth2/v2.0/token", "[redacted]", "/common/oauth2/v2.0/token"},
+	}
+
+	for _, tc := range pathChecks {
+		got := redactTeamsAPIPath(tc.level, tc.path)
+		if strings.Contains(got, tc.forbid) || !strings.Contains(got, tc.want) {
+			t.Fatalf("redactTeamsAPIPath(%d, %q) = %q, want %q without %q", tc.level, tc.path, got, tc.want, tc.forbid)
+		}
+	}
+}
+
+func TestMsTeamsIdentityChannelAndNilLoggerRedaction(t *testing.T) {
+	var buf bytes.Buffer
+
+	c := New(Credentials{})
+	c.rootLogger.SetOutput(&buf)
+	c.rootLogger.SetLevel(logrus.InfoLevel)
+	c.User = &User{MRI: "8:live:alice_personal", TenantID: "contoso.onmicrosoft.com"}
+
+	c.SetRedactMessageLogs("users")
+	c.logAuthenticatedIdentity()
+
+	if strings.Contains(buf.String(), "alice_personal") || !strings.Contains(buf.String(), "contoso.onmicrosoft.com") {
+		t.Fatalf("users level identity log unexpected: %s", buf.String())
+	}
+
+	buf.Reset()
+	c.SetRedactMessageLogs("all")
+	c.logAuthenticatedIdentity()
+
+	if strings.Contains(buf.String(), "alice_personal") || strings.Contains(buf.String(), "contoso.onmicrosoft.com") {
+		t.Fatalf("all level leaked MRI or tenant: %s", buf.String())
+	}
+
+	// emitMessage redacts DM channel at users and group channel at all.
+	buf.Reset()
+
+	c.MessageChan = make(chan *Message) // unbuffered, always full
+	c.SetRedactMessageLogs("users")
+	c.emitMessage(&Message{Type: EventPosted, Channel: "19:u1_u2@unq.gbl.spaces"})
+
+	if strings.Contains(buf.String(), "unq.gbl.spaces") {
+		t.Fatalf("emitMessage leaked DM channel at users: %s", buf.String())
+	}
+
+	buf.Reset()
+	c.SetRedactMessageLogs("all")
+	c.emitMessage(&Message{Type: EventPosted, Channel: "19:team-secret@thread.v2"})
+
+	if strings.Contains(buf.String(), "team-secret") {
+		t.Fatalf("emitMessage leaked channel at all: %s", buf.String())
+	}
+
+	// Nil-logger apiLogTransport must not panic.
+	nilTR := newAPILogTransport(msteamsRoundTripFunc(func(_ *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK}, nil
+	}), nil)
+
+	req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://teams.microsoft.com/v1/users/ME", nil)
+
+	resp, rtErr := nilTR.RoundTrip(req)
+	if resp != nil && resp.Body != nil {
+		resp.Body.Close()
+	}
+
+	if rtErr != nil {
+		t.Fatalf("nil-logger RoundTrip failed: %v", rtErr)
+	}
+}
+
+func TestMsTeamsRedactionAllocations(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping allocation assertions in short mode")
+	}
+
+	c := New(Credentials{})
+	c.rootLogger.SetOutput(io.Discard)
+	c.rootLogger.SetLevel(logrus.InfoLevel)
+	c.rootAPILogger.SetOutput(io.Discard)
+	c.rootAPILogger.SetLevel(logrus.ErrorLevel)
+	c.SetRedactMessageLogs("all")
+
+	okResp := &http.Response{StatusCode: http.StatusOK}
+	tr := newAPILogTransport(msteamsRoundTripFunc(func(_ *http.Request) (*http.Response, error) {
+		return okResp, nil
+	}), c.apiLogger, &c.apiStats)
+	tr.redactLogs = &c.redactLogs
+
+	req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://teams.microsoft.com/v1/users/ME/conversations/19:room@thread.v2/messages", nil)
+
+	allocs := testing.AllocsPerRun(100, func() {
+		resp, _ := tr.RoundTrip(req)
+		if resp != nil && resp.Body != nil {
+			resp.Body.Close()
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("disabled apiLogTransport.RoundTrip allocated %.1f times, want 0", allocs)
+	}
+
+	sess := &trouterSession{heartbeatSec: 30}
+
+	allocs = testing.AllocsPerRun(100, func() {
+		_ = c.handleSocketIOFrame(t.Context(), sess, "unhandled-payload")
+	})
+	if allocs != 0 {
+		t.Fatalf("disabled handleSocketIOFrame(unhandled) allocated %.1f times, want 0", allocs)
+	}
+
+	allocs = testing.AllocsPerRun(100, func() {
+		_ = c.handleSocketIOFrame(t.Context(), sess, "6:::ack")
+	})
+	if allocs != 0 {
+		t.Fatalf("disabled handleSocketIOFrame(ack) allocated %.1f times, want 0", allocs)
+	}
+
+	allocs = testing.AllocsPerRun(100, func() {
+		_ = redactPayloadBytes(654321)
+	})
+	if allocs > 1 {
+		t.Fatalf("redactPayloadBytes allocated %.1f times, want <= 1", allocs)
+	}
+
+	allocs = testing.AllocsPerRun(100, func() {
+		_ = sanitizeURLString("https://trouter.teams.microsoft.com/v4/a?epid=1")
+	})
+	if allocs != 0 {
+		t.Fatalf("sanitizeURLString(query) allocated %.1f times, want 0", allocs)
+	}
+
+	c.SetRedactMessageLogs("off")
+
+	allocs = testing.AllocsPerRun(100, func() {
+		_ = c.redactFrame("short trouter frame")
+	})
+	if allocs != 0 {
+		t.Fatalf("redactFrame(off, short) allocated %.1f times, want 0", allocs)
+	}
+}
+
+func TestMsTeamsSetRedactMessageLogsConcurrent(t *testing.T) {
+	c := New(Credentials{})
+	c.rootLogger.SetOutput(io.Discard)
+	c.rootLogger.SetLevel(logrus.TraceLevel)
+	c.rootAPILogger.SetOutput(io.Discard)
+	c.rootAPILogger.SetLevel(logrus.WarnLevel)
+
+	okResp := &http.Response{StatusCode: http.StatusOK}
+	tr := newAPILogTransport(msteamsRoundTripFunc(func(_ *http.Request) (*http.Response, error) {
+		return okResp, nil
+	}), c.apiLogger, &c.apiStats)
+	tr.redactLogs = &c.redactLogs
+
+	req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://teams.microsoft.com/v1/threads/19:r@thread.v2/members/8:live:alice", nil)
+	sess := &trouterSession{heartbeatSec: 30}
+	levels := []string{"off", "content", "users", "all"}
+
+	var wg sync.WaitGroup
+	for g := range 4 {
+		wg.Add(1)
+
+		go func(id int) {
+			defer wg.Done()
+
+			for i := range 100 {
+				c.SetRedactMessageLogs(levels[(id+i)%len(levels)])
+
+				resp, _ := tr.RoundTrip(req)
+				if resp != nil && resp.Body != nil {
+					resp.Body.Close()
+				}
+
+				_ = c.handleSocketIOFrame(t.Context(), sess, "6:::ack-data")
+			}
+		}(g)
+	}
+
+	wg.Wait()
 }
