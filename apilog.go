@@ -3,6 +3,7 @@ package msteamsclient
 import (
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	prefixed "github.com/matterbridge/logrus-prefixed-formatter"
@@ -39,12 +40,13 @@ func newLoggers() (*logrus.Logger, *logrus.Logger) {
 // apiLogTransport logs Teams API requests on the API logger without ever logging
 // query parameters, headers, or credentials.
 type apiLogTransport struct {
-	next   http.RoundTripper
-	logger *logrus.Entry
-	stats  *apiStatsCounters
+	next       http.RoundTripper
+	logger     *logrus.Entry
+	stats      *apiStatsCounters
+	redactLogs *atomic.Int32
 }
 
-func newAPILogTransport(next http.RoundTripper, logger *logrus.Entry, stats ...*apiStatsCounters) http.RoundTripper {
+func newAPILogTransport(next http.RoundTripper, logger *logrus.Entry, stats ...*apiStatsCounters) *apiLogTransport {
 	if next == nil {
 		next = http.DefaultTransport
 	}
@@ -83,7 +85,7 @@ func (t *apiLogTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	target := req.URL.Host + req.URL.Path
 
 	if err != nil {
-		t.logger.Warnf("%s %s: %s (%s)", req.Method, target, err, duration)
+		t.logger.Warnf("%s %s: %s (%s)", req.Method, target, redactErrValue(redactLevelFromAtomic(t.redactLogs), err), duration)
 
 		return resp, err
 	}

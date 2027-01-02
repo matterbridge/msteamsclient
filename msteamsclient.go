@@ -156,6 +156,7 @@ type Client struct {
 	trouterOverlapWait func(oldSessCtx, nextCtx context.Context, nextExited <-chan struct{})
 
 	httpClient *http.Client
+	redactLogs atomic.Int32
 	apiStats   apiStatsCounters
 
 	postCache     *lru.Cache[string, *ChatMessage]
@@ -247,9 +248,12 @@ func (c *Client) initHTTPClient() {
 		timeout = time.Duration(c.Timeout) * time.Second
 	}
 
+	tr := newAPILogTransport(c.newHTTPTransport(), c.apiLogger, &c.apiStats)
+	tr.redactLogs = &c.redactLogs
+
 	c.httpClient = &http.Client{
 		Timeout:   timeout,
-		Transport: newAPILogTransport(c.newHTTPTransport(), c.apiLogger, &c.apiStats),
+		Transport: tr,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
@@ -425,7 +429,7 @@ func (c *Client) Login(ctx context.Context) error {
 			return c.storedSessionExpiredErr(err)
 		}
 
-		c.logger.Warnf("Initial channel sync failed: %v", err)
+		c.logger.Warnf("Initial channel sync failed: %v", c.redactErr(err))
 	}
 
 	if c.sessionExpired.Load() {
@@ -670,7 +674,7 @@ func (c *Client) handleRequestError(ctx context.Context, method, rawURL string, 
 
 	backoff := time.Duration(attempt+1) * time.Second
 	c.logger.Warnf("Network error on %s %s (%v), backing off: %s (attempt %d/%d)",
-		method, sanitizeURLForErr(rawURL), reqErr, backoff, attempt+1, maxRetries)
+		method, sanitizeURLForErr(rawURL), c.redactErr(reqErr), backoff, attempt+1, maxRetries)
 
 	return true, sleepContext(ctx, backoff)
 }
@@ -728,7 +732,7 @@ func (c *Client) doRawOnce(ctx context.Context, method, rawURL string, kind auth
 
 		resp, err := c.httpClient.Do(req)
 		if err != nil {
-			return nil, 0, 0, err
+			return nil, 0, 0, sanitizeRequestError(err)
 		}
 
 		if isRedirectStatus(resp.StatusCode) && redirect < maxRedirects {
